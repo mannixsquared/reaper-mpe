@@ -62,6 +62,14 @@ inline std::vector<Bend> handleCurve(const std::vector<Bend>& nodes,bool smooth)
    for(int j=0;j<steps;++j) {
      double t=double(j)/steps,t2=t*t,t3=t2*t;
      double value=smooth ? (2*t3-3*t2+1)*nodes[i].value+(t3-2*t2+t)*h*slopes[i]+(-2*t3+3*t2)*nodes[i+1].value+(t3-t2)*h*slopes[i+1] : nodes[i].value+(nodes[i+1].value-nodes[i].value)*t;
+     if(smooth) {
+       double tension=std::clamp(nodes[i].tension,-1.0,1.0),delta=nodes[i+1].value-nodes[i].value;
+       if(delta==0) value+=tension*512*4*t*(1-t);
+       else {
+         double bent=tension>0 ? 1-std::pow(1-t,3) : t*t*t;
+         value+=(nodes[i].value+delta*bent-value)*std::abs(tension);
+       }
+     }
      out.push_back({nodes[i].fraction+h*t,std::clamp(int(std::lround(value)),0,16383)});
    }
  }

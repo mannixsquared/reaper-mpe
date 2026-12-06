@@ -4,7 +4,7 @@
 #include <vector>
 namespace mpe {
 struct Point { double x, y; };
-struct Bend { double fraction; int value; };
+struct Bend { double fraction; int value; double tension=0; };
 inline std::vector<Bend> curve(const std::vector<Point>& points, double left, double right, double baseline, double pixelsPerSemitone=12, double range=48) {
   std::vector<Bend> out;
   if (right <= left || pixelsPerSemitone <= 0 || range <= 0) return out;
@@ -112,6 +112,12 @@ inline double channelValueAt(const std::vector<PitchEvent>& events,double time) 
  if(next==events.end()) return previous.value;
  double f=(time-previous.time)/(next->time-previous.time);
  return previous.value+(next->value-previous.value)*shaped(f,previous.shape,previous.tension);
+}
+
+// A note's visible endpoint is its last playable tick, before note-off resets
+// or an adjacent note's initial expression take effect.
+inline double noteValueAt(const std::vector<PitchEvent>& events,const Note& note,double time) {
+ return channelValueAt(events,std::clamp(time,note.start,std::max(note.start,note.end-1)));
 }
 
 }

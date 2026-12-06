@@ -1,14 +1,14 @@
-Native per-note pitch editing inside REAPER's existing MIDI editor.
+REAPER MPE 0.2.0 adds editable vibrato, segment shaping, and a read-only pitch preview to REAPER’s MIDI editor.
 
-- Freehand and smooth curves, draggable handles, double-click insertion and Alt/Option-click deletion.
-- Natural vibrato with adjustable depth/rate, gentle fade-in/out and subtle variation.
-- Independent member-channel allocation and standard MIDI pitch-bend events with undo.
-- Dense multichannel MIDI buffer handling, validated snapshots and bounded curve sampling.
+- In Smooth mode, drag a segment up or down to change its curvature while keeping both handles fixed. Double-click to add a handle.
+- Revisit a note’s vibrato to adjust its depth and rate without stacking another pass. Shift-drag to change the start and ramp-in. The take stores the settings for subsequent edits.
+- With MPE editing off, faint pitch curves follow scrolling and zoom while REAPER’s normal note tools stay available.
+- Neutral pitch resets now go at the start of untuned notes on managed channels. Extending a newly edited note holds its final pitch. Redraw an older curve to clear a previous reset if it now falls inside the note.
 
 Downloads:
 
 - **macOS universal:** Intel and Apple Silicon, macOS 11+. Install `reaper_mpe_editor.dylib` in REAPER's `UserPlugins` folder. Requires js_ReaScriptAPI.
-- **Windows x64 preview:** Windows 10+ and 64-bit REAPER. Install `reaper_mpe_editor.dll` in `UserPlugins`. The Windows overlay is newly ported; CI verifies the build and shared core tests, but live Windows REAPER interaction still needs testing.
+- **Windows x64 preview:** Windows 10+ and 64-bit REAPER. Install `reaper_mpe_editor.dll` in `UserPlugins`. CI checks the build and shared core behavior. Live Windows REAPER interaction still needs testing.
 
 Restart REAPER, open a MIDI item, and run **MPE: Toggle per-note pitch editing**. Use an MPE lower-zone instrument with a **+/-48 semitone member-channel pitch-bend range**.
 

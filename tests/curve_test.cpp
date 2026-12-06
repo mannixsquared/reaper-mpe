@@ -1,5 +1,7 @@
 #include "curve.h"
 #include "handles.h"
+#include "pitch_preview.h"
+#include "curve_state.h"
 #include "view_state.h"
 #include <cassert>
 #include <iostream>
@@ -50,6 +52,30 @@ int main() {
  mpe::moveHandle(nodes,0,0.2,-100);assert(nodes.front().fraction==0 && nodes.front().value==0);
  mpe::moveHandle(nodes,2,0.4,20000);assert(nodes.back().fraction==1 && nodes.back().value==16383);
  mpe::moveHandle(nodes,1,2,8000);assert(nodes[1].fraction<1 && nodes[1].fraction>0);
+ // Segment curvature morphs from slow start to smooth in/out to fast
+ // start while retaining anchors, neighbouring segments and a fixed budget.
+ for(int direction:{-1,1}) {
+   std::vector<mpe::Bend> anchors{{0,8192},{0.5,8192+direction*512},{1,8192}};
+   auto original=mpe::handleCurve(anchors,true);
+   int previousQuarter=direction>0 ? 0 : 16383;
+   for(double tension:{-1.0,0.0,1.0}) {
+     anchors[0].tension=tension;auto shaped=mpe::handleCurve(anchors,true);
+     assert(anchors.size()==3 && shaped.size()==original.size());
+     assert(shaped.front().value==8192 && shaped[256].value==8192+direction*512 && shaped.back().value==8192);
+     for(size_t j=256;j<shaped.size();++j)assert(shaped[j].value==original[j].value);
+     for(size_t j=0;j<=256;++j)assert(shaped[j].value>=std::min(8192,8192+direction*512) && shaped[j].value<=std::max(8192,8192+direction*512));
+     assert(direction*(shaped[128].value-previousQuarter)>0);previousQuarter=shaped[128].value;
+   }
+ }
+ for(double tension:{-1.0,1.0}) {
+   auto bow=mpe::handleCurve({{0,8192,tension},{1,8192}},true);
+   assert(bow.front().value==8192 && bow.back().value==8192 && bow[256].value==8192+int(tension*512));
+ }
+ mpe::CurveState saved;saved.channel=1;saved.pitch=60;saved.start=0;saved.end=100;saved.nodes={{0,8192,0.4},{1,8704}};
+ mpe::CurveState loaded;assert(loaded.decode(saved.encode()) && loaded.nodes.size()==2 && loaded.nodes[0].tension==0.4);
+ std::vector<mpe::PitchEvent> savedEvents;for(auto b:mpe::ticks(mpe::handleCurve(saved.nodes,true),0,100))savedEvents.push_back({0,1,b.value,0,b.fraction,0,false});
+ assert(loaded.matches({0,1,60,0,100,true,false},savedEvents));savedEvents[1].value++;assert(!loaded.matches({0,1,60,0,100,true,false},savedEvents));
+ assert(!loaded.decode(saved.encode().substr(0,20)));
  // Painting back over time replaces that section; vertical strokes and
  // continued vertical movement past note-off always use the newest value.
  auto back=mpe::gesture({{0,100},{50,90},{90,80},{40,64}},0,100,100,false,12);
@@ -97,6 +123,25 @@ int main() {
  for(auto e:events) if(e.channel==1 && !e.muted) channel.push_back(e);
  for(double t=-10;t<=60;t+=0.25) assert(mpe::channelValueAt(channel,t)==mpe::valueAt(events,1,t));
  assert(mpe::channelValueAt({},0)==8192);
+ // Render the curve's final pitch, excluding the reset at note-off, even
+ // on very short notes. Playback channel lookups still include the reset.
+ std::vector<mpe::PitchEvent> reset{{0,1,8704,0,99,0,false},{1,1,8192,0,100,0,false}};
+ mpe::Note ending{0,1,60,0,100,true,false};
+ assert(mpe::noteValueAt(reset,ending,100)==8704);
+ assert(mpe::channelValueAt(reset,100)==8192);
+ ending.start=99;assert(mpe::noteValueAt(reset,ending,100)==8704);
+ // The passive preview skips neutral notes and caps sampling even when
+ // the editor is zoomed far in. The reset at a note boundary is excluded.
+ std::vector<mpe::Note> previewNotes{{0,1,60,0,1000,false,false},{1,1,60,1000,2000,false,false}};
+ std::vector<mpe::PitchEvent> previewBends{{0,1,8704,0,0,0,false},{1,1,8192,0,1000,0,false}};
+ int previewVertices=0,previewStrokes=0;
+ auto identity=[](double value){return value;};
+ mpe::buildPitchPreview(previewNotes,[&](const auto&)->const auto&{return previewBends;},identity,identity,
+   [](int){return 100.0;},12,2000,500,[&](double x,double y,bool muted,bool first){
+     ++previewVertices;if(first)++previewStrokes;
+     assert(x<=1000 && y==64 && !muted);
+   });
+ assert(previewVertices==257 && previewStrokes==1);
  // Read only the active take's layout; ignore other takes' CC lane heights.
  const std::string chunk="<ITEM\nCFGEDITVIEW 10 0.5 60 12\nCFGEDIT 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0\nVELLANE 128 80 0\nTAKE SEL\nCFGEDITVIEW 20 2 50 16\nCFGEDIT 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 1\nVELLANE 1 90 0\n>\n";
  mpe::ViewState view;

@@ -7,6 +7,8 @@
 #undef max
 #include "curve.h"
 #include "midi_batch.h"
+#include "vibrato_state.h"
+#include <thread>
 #include <dlfcn.h>
 #include <cassert>
 #include <cstring>
@@ -27,8 +29,9 @@ static ReaProject* project=(ReaProject*)3;
 static bool (*hook)(KbdSectionInfo*,int,int,int,int,HWND);
 static int (*toggle)(int);
 static int registeredCommand=50000;
+static void (*extensionTimer)();
 static accelerator_register_t* accelerator;
-static double viewLeft=0,viewRowHeight=12;
+static double viewLeft=0,viewZoom=1,viewRowHeight=12;
 static HWND getEditor() { return (HWND)editor; }
 static MediaItem_Take* getTake(HWND) { return take; }
 static int enumSel(MediaItem_Take*,int previous) { for(int i=previous+1;i<int(notes.size());++i) if(notes[i].selected) return i; return -1; }
@@ -46,13 +49,14 @@ static int showMessage(const char*,const char*,int) { ++messages; return 0; }
 static bool validate(ReaProject*,void* p,const char*) { return p==take; }
 static void update() {}
 static int changes(ReaProject*) { return revision; }
+static int playState(ReaProject*) { return 0; }
 static ReaProject* enumProjects(int,char*,int) { return project; }
 static MediaItem* getItem(MediaItem_Take*) { return (MediaItem*)4; }
 static double takeInfo(MediaItem_Take*,const char*) { return 0; }
 static bool chunk(MediaItem*,char* out,int n,bool) {++chunkCalls;snapshotCCs=ccs;snapshotNotes=notes;
  const char* text="<ITEM\nCFGEDITVIEW 0 1 60 12\nCFGEDIT 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0\n>\n";
  std::string state=text;
- state.replace(state.find("CFGEDITVIEW 0"),13,"CFGEDITVIEW "+std::to_string(viewLeft));
+ state.replace(state.find("CFGEDITVIEW 0 1"),15,"CFGEDITVIEW "+std::to_string(viewLeft)+" "+std::to_string(viewZoom));
  state.replace(state.find("60 12"),5,"60 "+std::to_string(viewRowHeight));
  snprintf(out,n,"%s",state.c_str()); return true;
 }
@@ -61,6 +65,7 @@ static MediaItem_Take* activeTake(MediaItem*) {return take;}
 static double convert(MediaItem_Take*,double value) { return value; }
 static bool deleteCC(MediaItem_Take*,int index) {++singleEventCalls; assert(sortDisabled); ccs.erase(ccs.begin()+index);++revision;return true; }
 static bool restoreExpected=false;
+static std::vector<mpe::RawEvent> textEvents;
 static bool getAll(MediaItem_Take*,char* out,int* size) {
  if(fullBufferOnce) {fullBufferOnce=false;++silentFullBufferReads;memset(out,0,*size);return true;}
  std::vector<mpe::RawEvent> records;
@@ -70,6 +75,7 @@ static bool getAll(MediaItem_Take*,char* out,int* size) {
    records.push_back({int64_t(n.end),flags,{char(0x80|n.channel),char(n.pitch),char(0)}});
  }
  for(auto c:ccs)records.push_back({int64_t(c.time),static_cast<unsigned char>((c.selected ? 1 : 0)|(c.muted ? 2 : 0)),{char(c.type|c.channel),char(c.a),char(c.b)}});
+ records.insert(records.end(),textEvents.begin(),textEvents.end());
  std::stable_sort(records.begin(),records.end(),[](auto a,auto b){return a.time<b.time;});
  std::vector<char> raw;int64_t previous=0;
  for(auto e:records) {
@@ -82,7 +88,7 @@ static bool getAll(MediaItem_Take*,char* out,int* size) {
 static bool setAll(MediaItem_Take*,const char* data,int bytes) {++bulkCalls;assert(mpe::validRaw(std::vector<char>(data,data+bytes),int(notes.size())));
  if(failInsert) {failInsert=false;restoreExpected=true;return false;}
  if(restoreExpected) {++restoreCount;restoreExpected=false;}
- std::vector<HostNote> nextNotes;std::vector<HostCC> nextCCs;
+ std::vector<HostNote> nextNotes;std::vector<HostCC> nextCCs;std::vector<mpe::RawEvent> nextText;
  size_t pos=0;int64_t time=0;
  while(pos<size_t(bytes)) {
    if(size_t(bytes)-pos<9)return false;
@@ -90,19 +96,22 @@ static bool setAll(MediaItem_Take*,const char* data,int bytes) {++bulkCalls;asse
    if(length<0 || size_t(length)>size_t(bytes)-pos)return false;
    time+=delta;const auto* msg=(const unsigned char*)data+pos;pos+=length;
    if(length<3)continue;
+   if(msg[0]==0xff){nextText.push_back({time,flags,std::string((const char*)msg,size_t(length))});continue;}
    int channel=msg[0]&15,type=msg[0]&0xf0;
    if(type==0x90 && msg[2])nextNotes.push_back({bool(flags&1),bool(flags&2),double(time),-1,channel,msg[1],msg[2]});
    else if(type==0x80 || type==0x90) {
      for(auto& n:nextNotes)if(n.end<0 && n.channel==channel && n.pitch==msg[1]) {n.end=double(time);break;}
    } else nextCCs.push_back({bool(flags&1),bool(flags&2),double(time),type,channel,msg[1],msg[2]});
  }
- notes=std::move(nextNotes);ccs=std::move(nextCCs);++revision;return true;
+ textEvents=std::move(nextText);notes=std::move(nextNotes);ccs=std::move(nextCCs);++revision;return true;
 }
 static bool shape(MediaItem_Take*,int,int* s,double* t) { *s=0;*t=0;return true; }
 static int undo(ReaProject*) { return 0; }
 static void toolbar(int,int) {}
 static HWND child(HWND,int id) { return id==1001 ? (HWND)editor : nullptr; }
 static int registration(const char* name,void* value) {
+ if(!strcmp(name,"timer"))extensionTimer=(void(*)())value;
+ if(!strcmp(name,"-timer"))extensionTimer=nullptr;
  if(!strcmp(name,"accelerator"))accelerator=(accelerator_register_t*)value;
  if(!strcmp(name,"command_id"))return registeredCommand;
  if(!strcmp(name,"custom_action"))return registeredCommand+1;
@@ -118,6 +127,7 @@ static void* function(const char* name) {
  API("ShowMessageBox",showMessage);API("ValidatePtr2",validate);API("UpdateArrange",update);API("GetProjectStateChangeCount",changes);API("EnumProjects",enumProjects);
  API("SetItemStateChunk",restoreItem);API("GetActiveTake",activeTake);API("GetItemStateChunk",chunk);API("GetMediaItemTake_Item",getItem);API("GetMediaItemTakeInfo_Value",takeInfo);API("MIDI_GetProjTimeFromPPQPos",convert);API("MIDI_GetPPQPosFromProjTime",convert);
  API("MIDI_DeleteCC",deleteCC);API("MIDI_GetAllEvts",getAll);API("MIDI_SetAllEvts",setAll);API("MIDI_GetCCShape",shape);API("Undo_DoUndo2",undo);API("Undo_DoRedo2",undo);API("RefreshToolbar2",toolbar);API("JS_Window_FindChildByID",child);
+ if(!strcmp(name,"GetPlayStateEx"))return (void*)playState;
  std::cerr<<"Unexpected API: "<<name<<"\n"; return nullptr;
 #undef API
 }
@@ -125,6 +135,7 @@ static void* function(const char* name) {
 - (void)commitCurve:(const std::vector<mpe::Bend>&)curve;
 - (bool)refresh;
 - (bool)refreshLayout;
+- (void)drawPitchPreview;
 - (double)xFor:(double)ppq;
 - (double)yFor:(int)pitch;
 - (std::vector<mpe::Bend>)handlesFor:(const mpe::Note&)note;
@@ -268,6 +279,39 @@ int main(int argc,char** argv) { @autoreleasepool {
  assert(undoBegin==undoBeforeAdd+2 && [view handlesFor:editable].size()==remaining.size());
 
 
+ // Smooth mode grabs the existing spline between handles. A click alone
+ // changes neither MIDI nor cached controls; dragging preserves both endpoints.
+ assert([view handlePitchKey:'S' modifiers:0]);
+ selectNote(view,0);
+ [view commitCurve:std::vector<mpe::Bend>{{0,8192},{0.5,8448},{1,8704}}];
+ auto splineNodes=[view handlesFor:editable];
+ assert(splineNodes.size()==2);
+ double grabTime=150,grabValue=8192;
+ for(auto c:ccs)if(c.channel==1 && c.type==0xe0 && c.time<=grabTime)grabValue=c.a+(c.b<<7);
+ NSPoint grab=NSMakePoint([view xFor:grabTime],[view yFor:60]-(grabValue-8192)/8192.0*48*12);
+ int beforeGrab=undoBegin,bulkBeforeGrab=bulkCalls;
+ sendMouse(NSEventTypeLeftMouseDown,grab);
+ sendMouse(NSEventTypeLeftMouseUp,grab);
+ assert(undoBegin==beforeGrab && bulkCalls==bulkBeforeGrab && [view handlesFor:editable].size()==2);
+ NSPoint bent=NSMakePoint(grab.x,grab.y-12);
+ sendMouse(NSEventTypeLeftMouseDown,grab);
+ sendMouse(NSEventTypeLeftMouseDragged,bent);
+ sendMouse(NSEventTypeLeftMouseUp,bent);
+ auto bentNodes=[view handlesFor:editable];
+ assert(undoBegin==beforeGrab+1 && bentNodes.size()==2);
+ assert(bentNodes.front().value==8192 && bentNodes.back().value==8704);
+ assert(bentNodes.front().tension>0 && bentNodes.front().tension<1);
+ // A model reload restores the exact anchors and tension from saved metadata.
+ selectNote(view,0);auto restoredShape=[view handlesFor:editable];
+ assert(restoredShape.size()==2 && restoredShape.front().tension==bentNodes.front().tension);
+ // Drag down past the original shape to reach the opposite bend direction.
+ grabValue=8192;for(auto c:ccs)if(c.channel==1 && c.type==0xe0 && c.time<=grabTime)grabValue=c.a+(c.b<<7);
+ grab.y=[view yFor:60]-(grabValue-8192)/8192.0*48*12;
+ NSPoint down=NSMakePoint(grab.x,grab.y+60);
+ sendMouse(NSEventTypeLeftMouseDown,grab);sendMouse(NSEventTypeLeftMouseDragged,down);sendMouse(NSEventTypeLeftMouseUp,down);
+ auto downNodes=[view handlesFor:editable];assert(downNodes.size()==2 && downNodes.front().tension<0);
+ assert(downNodes.front().value==8192 && downNodes.back().value==8704);
+
  // The replacement toolbar tool applies a deterministic natural vibrato to
  // the selected note in one undo step, preserving every note and its endpoints.
  assert(![view handlePitchKey:'C' modifiers:0]);
@@ -276,17 +320,95 @@ int main(int argc,char** argv) { @autoreleasepool {
  sendMouse(NSEventTypeLeftMouseDown,NSMakePoint([view xFor:150],[view yFor:60]));
  sendMouse(NSEventTypeLeftMouseUp,NSMakePoint([view xFor:150],[view yFor:60]));
  assert(undoBegin==beforeVibrato+1 && notes.size()==2 && notes[0].pitch==60);
+ // Reapplying the tool reloads its persisted baseline instead of stacking.
+ auto firstVibrato=ccs;
+ sendMouse(NSEventTypeLeftMouseDown,NSMakePoint([view xFor:150],[view yFor:60]));
+ sendMouse(NSEventTypeLeftMouseUp,NSMakePoint([view xFor:150],[view yFor:60]));
+ assert(std::count_if(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);})==1 && ccs.size()==firstVibrato.size());
+ for(size_t i=0;i<ccs.size();++i)assert(ccs[i].time==firstVibrato[i].time && ccs[i].a==firstVibrato[i].a && ccs[i].b==firstVibrato[i].b);
+ // Shift-drag adjusts onset and attack independently of depth/rate.
+ NSPoint timingPress=NSMakePoint([view xFor:150],[view yFor:60]);
+ NSPoint timingEnd=NSMakePoint(timingPress.x+40,timingPress.y-20);
+ sendMouse(NSEventTypeLeftMouseDown,timingPress,1,NSEventModifierFlagShift);
+ sendMouse(NSEventTypeLeftMouseDragged,timingEnd,1,NSEventModifierFlagShift);
+ sendMouse(NSEventTypeLeftMouseUp,timingEnd,1,NSEventModifierFlagShift);
+ mpe::VibratoState stored;assert(stored.decode(std::find_if(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);})->message,editable));
+ assert(std::abs(stored.start-0.35)<0.0001 && std::abs(stored.ramp-0.45)<0.0001);
+ assert(stored.depth==35 && stored.rate==5.5 && std::count_if(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);})==1);
+ // A direct pitch edit invalidates the saved vibrato layer.
+ assert([view handlePitchKey:'0' modifiers:0]);assert(std::none_of(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);}));
  assert([view handlePitchKey:'F' modifiers:0]);
  // Escape is consumed before native editor shortcuts. Even auto-repeat after
- // removing the overlay stays swallowed until key-up; then native keys resume.
+ // leaving edit mode stays swallowed until key-up. Then native keys resume.
  [timer retain];
  key.message=WM_KEYDOWN;key.wParam=27;
  assert(accelerator->translateAccel(&key,accelerator)==1);
- assert(editor.subviews.count==0 && toggle(registeredCommand)==0 && !timer.valid);
+ assert(editor.subviews.count==1 && editor.subviews[0]==view && toggle(registeredCommand)==0 && !timer.valid);
+ assert(![view acceptsFirstResponder] && [view hitTest:NSMakePoint(120,152)]==nil);
  key.lParam=LPARAM(1)<<30;assert(accelerator->translateAccel(&key,accelerator)==1);key.lParam=0;
  key.message=WM_KEYUP;assert(accelerator->translateAccel(&key,accelerator)==1);
  key.message=WM_KEYDOWN;assert(accelerator->translateAccel(&key,accelerator)==0);
- [timer release];
+ // Native changes refresh the passive curve. Its paint path uses cached
+ // geometry and does not ask the host for another chunk or MIDI scan.
+ for(auto& cc:ccs)if(cc.type==0xe0 && cc.channel==1 && cc.time==299)cc.b=68;
+ ++revision;assert([view refresh] && [view refreshLayout]);
+ NSBitmapImageRep* bitmap=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr
+    pixelsWide:900 pixelsHigh:500 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+    colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+ [NSGraphicsContext saveGraphicsState];
+ [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap]];
+ int previewChunks=chunkCalls,previewEnums=enumCalls,previewWrites=bulkCalls,previewHashes=hashCalls;
+ [view drawPitchPreview];
+ Ivar paths=class_getInstanceVariable(view.class,"pitchPreview");
+ auto cachedPaths=(NSBezierPath**)((char*)view+ivar_getOffset(paths));
+ NSInteger vertices=cachedPaths[0].elementCount;
+ assert(vertices>2 && cachedPaths[1].elementCount==0);
+ [view drawPitchPreview];
+ assert(cachedPaths[0].elementCount==vertices);
+
+ // Simulate a native viewport change with no MIDI/project revision or piano
+ // roll input event. The passive timer must discover it and rebuild the path.
+ NSTimer* previewTimer=object_getIvar(view,timerIvar);
+ assert(previewTimer && previewTimer.valid && previewTimer!=timer);
+ NSPoint beforeScroll{};
+ [cachedPaths[0] elementAtIndex:0 associatedPoints:&beforeScroll];
+ viewLeft=25;viewZoom=1.5;viewRowHeight=18;
+ [previewTimer fire];
+ [view drawPitchPreview];
+ NSPoint afterScroll{};
+ [cachedPaths[0] elementAtIndex:0 associatedPoints:&afterScroll];
+ assert(afterScroll.x==(beforeScroll.x-25)*1.5 && afterScroll.y!=beforeScroll.y);
+ assert(chunkCalls==previewChunks+1);
+ // A cycle with the same layout can check geometry without invalidating the
+ // cached path or touching the MIDI model.
+ [previewTimer fire];
+ assert(chunkCalls==previewChunks+1);
+ std::this_thread::sleep_for(std::chrono::milliseconds(160));
+ viewLeft=0;viewZoom=1;viewRowHeight=12;
+ [previewTimer fire];
+ [view drawPitchPreview];
+ NSPoint restoredPosition{};
+ [cachedPaths[0] elementAtIndex:0 associatedPoints:&restoredPosition];
+ assert(NSEqualPoints(beforeScroll,restoredPosition) && chunkCalls==previewChunks+2);
+ [NSGraphicsContext restoreGraphicsState];[bitmap release];[timer release];
+ assert(chunkCalls==previewChunks+2 && enumCalls==previewEnums && bulkCalls==previewWrites && hashCalls==previewHashes);
+ // The toggle reuses the same view and restores editing input.
+ assert(hook(nullptr,registeredCommand,0,0,0,nullptr));
+ assert(editor.subviews.count==1 && editor.subviews[0]==view && toggle(registeredCommand)==1 && [view acceptsFirstResponder]);
+ assert(hook(nullptr,registeredCommand,0,0,0,nullptr));
+ assert(![view acceptsFirstResponder] && toggle(registeredCommand)==0);
+ // Native note creation with the overlay off still initializes its channel.
+ int undoBeforeNative=undoBegin;
+ notes.push_back({false,false,400,500,1,67,100});++revision;
+ assert(extensionTimer);extensionTimer();
+ bool nativeReset=false;for(auto c:ccs)if(c.type==0xe0 && c.channel==1 && c.time==400 && c.a==0 && c.b==64)nativeReset=true;
+ assert(nativeReset && undoBegin==undoBeforeNative);
+ // Moving the native note relocates its tagged reset instead of leaving an
+ // audible reset behind in another extended note.
+ notes.back().start=420;notes.back().end=520;++revision;
+ std::this_thread::sleep_for(std::chrono::milliseconds(110));extensionTimer();
+ bool relocated=false;for(auto c:ccs)if(c.type==0xe0 && c.channel==1){assert(c.time!=400);if(c.time==420 && c.a==0 && c.b==64)relocated=true;}
+ assert(relocated);
  assert(entry(nullptr,nullptr)==0);[editor release];
  // Objective-C classes stay registered for process lifetime; do not dlclose.
  std::cout<<"Plugin host: persistent overlay, multi-note edits, redraw replacement, channel isolation, rollback, stale-stroke rejection, toggle, shortcut capture, Escape lifecycle and immediate viewport sync passed.\n";
