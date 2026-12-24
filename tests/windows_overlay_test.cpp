@@ -23,6 +23,11 @@ int main() {
  assert(Gdiplus::GdiplusStartup(&gdiplusToken,&startup,nullptr)==Gdiplus::Ok);
  HWND piano=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,800,300,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
  assert(piano);
+ // Windows can discard invalidations for a hidden window. Exercise the
+ // update region used by the fallback on a visible, non-activating host.
+ ShowWindow(piano,SW_SHOWNOACTIVATE);
+ UpdateWindow(piano);
+ assert(IsWindowVisible(piano));
  editor=std::make_unique<Editor>();
  editor->piano=piano;
  editor->view={0,1,67,12,0,0};
@@ -44,9 +49,9 @@ int main() {
  // Simulate successive narrow direct playhead restores and partial paints.
  HDC dc=GetDC(piano);assert(dc);
  for(int x=60;x<700;x+=7) {
-  PatBlt(dc,x,0,2,300,WHITENESS);
+  assert(PatBlt(dc,x,0,2,300,WHITENESS));
   RECT strip{x,0,x+2,300};
-  InvalidateRect(piano,&strip,FALSE);
+  assert(InvalidateRect(piano,&strip,FALSE));
   SendMessageW(piano,WM_PAINT,0,0);
   editor->present();
  }
@@ -68,9 +73,11 @@ int main() {
  editor->fallback=true;editor->editing=true;
  for(int state:{1,0,0}) {
   transport=state;editor->lastRepair=GetTickCount()-101;
-  ValidateRect(piano,nullptr);
+  assert(ValidateRect(piano,nullptr));
+  assert(!GetUpdateRect(piano,nullptr,FALSE));
   bool expect=transport || editor->wasPlaying;
   editor->present();
+  assert(editor->wasPlaying==bool(state));
   assert(bool(GetUpdateRect(piano,nullptr,FALSE))==expect);
  }
  RefreshToolbar2=refreshToolbar;
