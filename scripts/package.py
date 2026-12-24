@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package only the built plugin, installation instructions and SDK notices."""
+"""Package the built plugin, documentation, release notes and SDK notices."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -27,9 +27,10 @@ if not args.binary.is_file():
 with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as bundle:
     bundle.write(args.binary, f'{name}/{args.binary.name}')
     bundle.write(ROOT / 'README.md', f'{name}/README.md')
+    bundle.write(ROOT / 'RELEASE_NOTES.md', f'{name}/RELEASE_NOTES.md')
     bundle.writestr(f'{name}/INSTALL.txt', install)
     for source in (ROOT / 'third_party/reaper-sdk/sdk/reaper_plugin.h', ROOT / 'third_party/WDL/WDL/swell/swell.h'):
         bundle.write(source, f'{name}/third-party-notices/{source.name}')
 checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-(archive.with_suffix('.zip.sha256')).write_text(f'{checksum}  {archive.name}\n')
+archive.with_suffix('.zip.sha256').write_bytes(f'{checksum}  {archive.name}\n'.encode('utf-8'))
 print(archive)

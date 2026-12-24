@@ -1,20 +1,25 @@
-REAPER MPE 0.3.0 lets you repaint part of a pitch curve, snap pitches to semitones and apply vibrato between two handles.
+**REAPER MPE 0.4 Beta** addresses reports that the playhead leaves vertical gaps in pitch curves and toolbar text on Windows. The overlay now draws on a separate layer so REAPER can repaint the piano roll during playback.
 
-## What’s new
+## What to test on Windows
 
-- **Freehand (F)** replaces only the time you draw across. Drag in either direction to touch up a bend. Use **Flat (0)** to reset the whole note.
-- **Snap (N)** rounds Freehand pitches, Smooth stroke endpoints and handle positions to the nearest semitone. It starts off. Toggling it leaves existing MIDI unchanged.
-- **Segment (G)** applies vibrato between the handles around your click. To add vibrato after a bend, double-click in Smooth or Freehand to place a handle where the bend ends, then press **G** and click to its right. Each segment remembers its settings. **V** still applies vibrato to the whole note.
-- **Smoother vibrato** uses linear interpolation between MIDI points. Existing stepped vibrato stays unchanged until you edit it. The editor can read whole-note vibrato settings saved by 0.2.0.
-- **Faint pitch curves** follow active scrolling and zooming at the edit overlay’s refresh rate. The preview skips drawing on takes with no pitch bends or only neutral resets.
+1. Turn on pitch editing and play across several notes with bends or vibrato. Watch the curves and toolbar as the playhead passes.
+2. Stop playback **without clicking in the editor**. Check that the curves and text are still intact.
+3. Turn off editing and repeat with the faint pitch curves visible.
 
-Freehand, Smooth and Flat edits remove the note’s editable vibrato settings. Freehand keeps the pitch events outside the stroke.
+The automated Windows test simulates playhead redraws. We still need feedback from live REAPER sessions. If you see gaps, please include a screenshot, your Windows and REAPER versions, display scaling, and whether the MIDI editor was docked.
+
+## Pitch curve changes on both platforms
+
+- **Show or hide faint curves** with **MPE: Toggle faint pitch curves when not editing** in the Main or MIDI Editor action list. The preview starts on and remembers your choice across restarts. Turning it off also stops the preview scroll timer. Curves remain visible while editing.
+- **Channel 1 bends** stay in REAPER’s pitch bend lane and keep their original playback behaviour. Only MPE member channels 2–16 supply bend data for the per-note curves. This prevents ordinary channel 1 bends from appearing exaggerated.
 
 ## Installation
 
-- **macOS universal** supports Intel and Apple Silicon on macOS 11 or later. Copy `reaper_mpe_editor.dylib` to REAPER’s `UserPlugins` folder. Install js_ReaScriptAPI if needed.
-- **Windows x64 preview** requires 64-bit REAPER on Windows 10 or later. Copy `reaper_mpe_editor.dll` to `UserPlugins`. The Windows build and shared tests run in CI. Live Windows REAPER interaction still needs testing.
+In REAPER, choose **Options > Show REAPER resource path**. Quit REAPER and copy the plug-in for your system into the `UserPlugins` folder, replacing the previous version.
 
-Restart REAPER, open a MIDI item and run **MPE: Toggle per-note pitch editing**. Use an MPE lower-zone instrument with a **±48 semitone member-channel pitch-bend range**.
+- **Windows x64** requires 64-bit REAPER on Windows 10 or later. Use `reaper_mpe_editor.dll` (unsigned).
+- **macOS universal** supports Apple Silicon and Intel on macOS 11 or later. Use `reaper_mpe_editor.dylib` (ad-hoc signed, unnotarized). Install js_ReaScriptAPI if needed.
 
-Each ZIP has a SHA-256 checksum file. The macOS plug-in is ad-hoc signed and lacks Apple notarization. The Windows plug-in is unsigned. See the included README for controls and limitations.
+Restart REAPER, open a MIDI item and run **MPE: Toggle per-note pitch editing**. Set your instrument to MPE lower zone with a **±48 semitone member-channel bend range**.
+
+To revert, reinstall [REAPER MPE 0.3.0](https://github.com/mannixsquared/reaper-mpe/releases/tag/v0.3.0) using the same steps.
