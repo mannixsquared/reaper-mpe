@@ -9,6 +9,7 @@ void buildPitchPreview(const std::vector<Note>& notes, Channel channel, X xFor,
                        PPQ ppqFor, Y yFor, double rowHeight, double width,
                        double bottom, Vertex vertex) {
  for(const auto& note:notes) {
+   if(!isMemberChannel(note.channel))continue;
    const auto& bends=channel(note);
    if(bends.empty() || note.end<=note.start)continue;
    const double base=yFor(note.pitch);

@@ -31,5 +31,7 @@
 #define REAPERAPI_WANT_MIDI_GetCCShape
 #define REAPERAPI_WANT_Undo_DoUndo2
 #define REAPERAPI_WANT_Undo_DoRedo2
+#define REAPERAPI_WANT_GetExtState
+#define REAPERAPI_WANT_SetExtState
 #define REAPERAPI_WANT_RefreshToolbar2
 #include "reaper_plugin_functions.h"

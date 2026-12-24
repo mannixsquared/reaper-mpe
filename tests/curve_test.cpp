@@ -138,7 +138,8 @@ int main() {
  ending.start=99;assert(mpe::noteValueAt(reset,ending,100)==8704);
  // The passive preview skips neutral notes and caps sampling even when
  // the editor is zoomed far in. The reset at a note boundary is excluded.
- std::vector<mpe::Note> previewNotes{{0,1,60,0,1000,false,false},{1,1,60,1000,2000,false,false}};
+ assert(!mpe::isMemberChannel(0) && mpe::isMemberChannel(1) && mpe::isMemberChannel(15));
+ std::vector<mpe::Note> previewNotes{{0,1,60,0,1000,false,false},{1,1,60,1000,2000,false,false},{2,0,60,0,1000,false,false}};
  std::vector<mpe::PitchEvent> previewBends{{0,1,8704,0,0,0,false},{1,1,8192,0,1000,0,false}};
  int previewVertices=0,previewStrokes=0;
  auto identity=[](double value){return value;};

@@ -12,7 +12,9 @@ A C++ REAPER extension for macOS and Windows (Windows UI preview) that draws per
 6. Drag a selected curve’s handle to reshape it, or draw away from the handles to repaint a section in Freehand mode. Release to commit. Up raises pitch, down lowers it: **one piano-roll row = one semitone**, following vertical zoom. The overlay stays on, so select another note and continue.
 7. Click **Off**, press **Escape**, or run the toggle action again to return to native note editing. Pitch data remains ordinary MIDI and plays without the extension.
 
-When MPE editing is off, faint lines show the pitch bends of affected notes in the active take. Notes at neutral pitch stay unmarked. The preview keeps REAPER's normal mouse and keyboard controls available and caches the visible curves between changes to the MIDI or viewport. A separate viewport check follows native scrolling and zoom even when REAPER leaves the project revision unchanged. It checks less often while idle and skips takes without pitch bends.
+Use **MPE: Toggle faint pitch curves when not editing** in the MIDI Editor or Main action list to show or hide the preview. It defaults to on and REAPER remembers your choice across restarts. You can assign it to a shortcut or toolbar button. Turning it off removes the preview overlay and its scroll timer. Editing still shows the per-note curves.
+
+When MPE editing is off and the preview is enabled, faint lines show pitch bends on member channels 2–16 in the active take. Notes at neutral pitch stay unmarked. The preview keeps REAPER's normal mouse and keyboard controls available and caches the visible curves between changes to the MIDI or viewport. A separate viewport check follows native scrolling and zoom even when REAPER leaves the project revision unchanged. It checks less often while idle and skips takes without pitch bends.
 
 The small toolbar in the MIDI ruler has these controls:
 
@@ -45,6 +47,8 @@ The editor reads saved whole-note vibrato from 0.2.0. Vibrato without saved sett
 **Undo:** Cmd-Z undoes the last edit; Cmd-Shift-Z redoes it while edit mode is on. Each committed curve is one undo step. Native edits, undo, and redo are re-read so displayed curves reflect the MIDI take rather than a separate saved drawing.
 
 ## Mapping and channels
+
+The overlay shows pitch bends on MPE member channels 2–16. Channel 1 is the lower-zone manager. Its shared pitch bends stay in REAPER’s pitch bend lane and are excluded from both the faint preview and the editable curves. You can still edit a note on channel 1. Its first per-note edit moves it to an available member channel without copying the shared bend.
 
 The overlay reads the active take's editor zoom and scroll state and attaches to the piano-roll child view. It follows scroll/zoom with a 60 Hz common-run-loop viewport timer, a coalesced update immediately after native wheel/trackpad delivery. Layout refresh is separate from MIDI-content polling. Per-channel binary-search lookups avoid rescanning all bend events for each rendered pixel. A view change during a stroke cancels that stroke. Scrolling passes to the native editor. Changing the active editor, take, or project closes edit mode.
 
@@ -103,7 +107,7 @@ Official Cockos REAPER SDK and WDL headers are downloaded into ignored `third_pa
 
 `Build and release` builds on pushes to `main`, pull requests, version tags and manual dispatch. macOS builds a single ad-hoc signed universal dylib; Windows builds an x64 DLL with a statically linked runtime. Both run the portable engine tests; macOS also runs Cocoa keyboard and mock-host integration tests; Windows verifies DLL loading, exports and clean unload. Native REAPER is not installed on CI runners.
 
-Push a new `v*` tag to publish a GitHub prerelease after both platform jobs pass. Each release contains platform ZIPs, installation instructions, SDK/WDL notices, and SHA-256 checksums. The first release is `v0.1.0`. The Windows overlay uses Win32 subclassing and a thread-local keyboard hook, sharing the curve/handle/vibrato/MIDI algorithms with macOS. It remains a live-UI preview until tested in Windows REAPER.
+Push a new `v*` tag to publish a GitHub prerelease after both platform jobs pass. Each release contains platform ZIPs, installation instructions, SDK/WDL notices, and SHA-256 checksums. The first release is `v0.1.0`. The Windows overlay draws into a transparent child window so playhead updates can repaint the piano roll independently. If the host cannot create a layered child, the overlay falls back to direct painting with a final redraw on transport stop. Windows CI simulates playhead strips, partial paints and resizing in a native test window. It remains a live-UI preview until tested in Windows REAPER.
 
 CMake build (macOS with CMake or Windows with Visual Studio 2022 C++ tools and CMake):
 

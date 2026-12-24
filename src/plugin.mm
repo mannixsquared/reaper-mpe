@@ -12,6 +12,7 @@
 #include "pitch_reset_sync.h"
 #include "pitch_preview.h"
 #include "preview_viewport.h"
+#include "preview_action.h"
 #include "performance.h"
 #include <cstdio>
 #include "view_state.h"
@@ -22,6 +23,7 @@
 #include <array>
 #include <dispatch/dispatch.h>
 static reaper_plugin_info_t* host;
+static mpe::PreviewAction previewAction;
 static int command, midiCommand;
 static gaccel_register_t action{};
 static custom_action_register_t midiAction{32060,"MPE_DRAW_PITCH_TOGGLE_MIDI","MPE: Toggle per-note pitch editing",nullptr};
@@ -91,7 +93,10 @@ static bool readPitchHash(MediaItem_Take* take,char* output,int size) {return mp
 - (void)commitCurve:(const std::vector<mpe::Bend>&)bends;
 @end
 static MPEPitchView* overlay;
-static int toggleState(int cmd) { return cmd==command || cmd==midiCommand ? (overlay && overlay->editing ? 1 : 0) : -1; }
+static int toggleState(int cmd) {
+ if(previewAction.matches(cmd))return previewAction.enabled;
+ return cmd==command || cmd==midiCommand ? (overlay && overlay->editing ? 1 : 0) : -1;
+}
 static NSView* asView(HWND handle) {
  id object=(id)handle;
  if([object isKindOfClass:NSWindow.class]) return [(NSWindow*)object contentView];
@@ -269,7 +274,7 @@ static NSView* asView(HWND handle) {
      bool sel,muted; double time; int type,ch,a,b;
      if(!MIDI_GetCC(take,i,&sel,&muted,&time,&type,&ch,&a,&b)) continue;
      used[ch]=true;
-     if(type==0xE0) {
+     if(type==0xE0 && mpe::isMemberChannel(ch)) {
        int shape=0; double tension=0; MIDI_GetCCShape(take,i,&shape,&tension);
        events.push_back({i,ch,a+(b<<7),shape,time,tension,muted});
      }
@@ -657,6 +662,7 @@ static void closeOverlay() {
 }
 static void stopEditing() {
  if(!overlay || !overlay->editing)return;
+ if(!previewAction.enabled){closeOverlay();return;}
  overlay->editing=false;
  [overlay stopInput];
  overlay->dragging=false;overlay->pendingHandleInsert=false;
@@ -694,6 +700,7 @@ static void tick() {
  if(overlay && (!valid || project!=overlay->project || editor!=overlay->editor || take!=overlay->take || !overlay.window.isVisible))closeOverlay();
  if(!valid)return;
  if(!overlay) {
+   if(!previewAction.enabled)return;
    auto parent=pianoView(editor);
    if(!parent.window.isVisible || !attachOverlay(editor,take,project,parent,false))return;
  }
@@ -749,6 +756,11 @@ static int translatePitchKey(MSG* msg,accelerator_register_t*) {
  return 1; // Suppress native shortcut/action processing (including note slicing).
 }
 static bool onAction(KbdSectionInfo*,int cmd,int,int,int,HWND) {
+ if(previewAction.matches(cmd)) {
+   previewAction.toggle();
+   if(!previewAction.enabled && overlay && !overlay->editing)closeOverlay();
+   return true;
+ }
  if(cmd!=command && cmd!=midiCommand) return false;
  if(overlay && overlay->editing) { stopEditing(); return true; }
  HWND editor=MIDIEditor_GetActive();
@@ -776,7 +788,7 @@ static bool onAction(KbdSectionInfo*,int cmd,int,int,int,HWND) {
 }
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE,reaper_plugin_info_t* rec) {
  if(!rec) {
-   closeOverlay(); mpe::applicationGate::uninstall(); if(host) { host->Register("-accelerator",&keyboardHook); heldKeys.fill(false); host->Register("-timer",(void*)tick); host->Register("-hookcommand2",(void*)onAction); host->Register("-toggleaction",(void*)toggleState); host->Register("-gaccel",&action); if(midiCommand) host->Register("-custom_action",&midiAction); } host=nullptr; return 0;
+   closeOverlay(); mpe::applicationGate::uninstall(); if(host) { host->Register("-accelerator",&keyboardHook); heldKeys.fill(false); host->Register("-timer",(void*)tick); host->Register("-hookcommand2",(void*)onAction); host->Register("-toggleaction",(void*)toggleState); previewAction.uninstall(host);host->Register("-gaccel",&action); if(midiCommand) host->Register("-custom_action",&midiAction); } host=nullptr; return 0;
  }
  if(rec->caller_version!=REAPER_PLUGIN_VERSION || REAPERAPI_LoadAPI(rec->GetFunc)) return 0;
  host=rec;
@@ -784,6 +796,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
  command=host->Register("command_id",(void*)"MPE_DRAW_ONE_NOTE"); if(!command) return 0;
  action.accel.cmd=command; action.desc="MPE: Toggle per-note pitch editing";
  host->Register("gaccel",&action); midiCommand=host->Register("custom_action",&midiAction);
+ previewAction.install(host);
  keyboardHook={translatePitchKey,true,nullptr}; host->Register("accelerator",&keyboardHook);
  host->Register("hookcommand2",(void*)onAction); host->Register("toggleaction",(void*)toggleState); host->Register("timer",(void*)tick);
  return 1;
