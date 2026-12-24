@@ -44,15 +44,11 @@ inline std::vector<Bend> gesture(const std::vector<Point>& points, double left, 
   auto endpoints=curve({points.front(),points.back()},left,right,baseline,pixelsPerSemitone,48,snap);
   if(endpoints.empty())return {};
   if(endpoints.size()==1)return {{0,endpoints.front().value},{1,endpoints.front().value}};
-  Bend a=endpoints.front(), b=endpoints.back();
-  std::vector<Bend> out;
-  for(int i=0;i<=96;++i) {
-    double t=i/96.0, ease=t*t*(3-2*t);
-    out.push_back({a.fraction+(b.fraction-a.fraction)*t,int(std::lround(a.value+(b.value-a.value)*ease))});
-  }
-  if(out.front().fraction>0) out.insert(out.begin(),{0,out.front().value});
-  if(out.back().fraction<1) out.push_back({1,out.back().value});
-  return out;
+  if(endpoints.front().value==endpoints.back().value)return {{0,endpoints.front().value},{1,endpoints.back().value}};
+  endpoints.front().shape=2; // REAPER slow start/end is the same cubic.
+  if(endpoints.front().fraction>0) endpoints.insert(endpoints.begin(),{0,endpoints.front().value});
+  if(endpoints.back().fraction<1) endpoints.push_back({1,endpoints.back().value});
+  return endpoints;
 }
 // Native MIDI timestamps are integral ticks. Coalesce samples landing on the
 // same tick and keep the last event strictly before note-off, so redraws replace
@@ -94,7 +90,7 @@ inline double shaped(double t,int shape,double tension=0) {
   t=std::clamp(t,0.0,1.0);
   switch(shape) {
     case 0: return t>=1 ? 1 : 0;
-    case 2: return (1-std::cos(t*3.141592653589793))/2;
+    case 2: return t*t*(3-2*t);
     case 3: return 1-std::pow(1-t,3);
     case 4: return t*t*t;
     case 5: return std::clamp(t+tension*t*(1-t),0.0,1.0); // approximate external Bezier tension
@@ -161,8 +157,36 @@ void drawStroke(const Note& note,const std::vector<PitchEvent>& data,const std::
  };
  auto range=editRange(note,note.channel,stroke);
  original(note.start,range.first-1);
- for(auto point:stroke)vertex(x(note.start+point.fraction*(note.end-note.start)),point.value);
+ for(size_t i=0;i<stroke.size();++i) {
+   auto point=stroke[i];
+   vertex(x(note.start+point.fraction*(note.end-note.start)),point.value);
+   if(point.shape==2 && i+1<stroke.size()) {
+     auto next=stroke[i+1];
+     for(int j=1;j<96;++j) {
+       double t=j/96.0,f=point.fraction+t*(next.fraction-point.fraction);
+       vertex(x(note.start+f*(note.end-note.start)),point.value+shaped(t,2)*(next.value-point.value));
+     }
+   }
+ }
  original(range.last+1,note.end-1);
+}
+
+// Approximate a cubic with linear CCs only when it has no native equivalent.
+// Relative to its chord a cubic vanishes at both ends. The two quarter-point
+// errors bound the whole deviation by 4/3 of their maximum (including S bends).
+// Allow another half unit for 14-bit rounding. Emit interior ticks only.
+template<class Value,class Emit>
+void linearizeCubic(double a,double b,Value value,Emit emit) {
+ if(b-a<2)return;
+ const double left=value(a),right=value(b);
+ auto error=[&](double t) {
+   return std::abs(value(a+(b-a)*t)-(left+(right-left)*t));
+ };
+ if(std::max(error(0.25),error(0.75))<=0.75)return;
+ const double mid=a+std::floor((b-a)/2);
+ linearizeCubic(a,mid,value,emit);
+ emit(mid,value(mid));
+ linearizeCubic(mid,b,value,emit);
 }
 
 // Keep the MIDI on either side of a local edit. A guard one tick beyond
@@ -185,12 +209,31 @@ inline std::vector<Bend> splicePitch(const Note& note,const std::vector<PitchEve
    auto it=std::lower_bound(data.begin(),data.end(),a,[](const PitchEvent& e,double t){return e.time<t;});
    auto guard=[&](double time) {
      int shape=it==data.begin() ? 0 : (it-1)->shape;
-     if(shape==5)shape=1; // A synthetic guard has no native Bezier attachment.
+     if(shape>=2)shape=1; // A cropped easing curve needs new slopes.
      append({time,int(std::lround(noteValueAt(data,note,time))),0,time==last ? 0 : shape});
    };
-   if(it==data.end() || it->time>a)guard(a);
+   auto easing=[&] {
+     return it!=data.begin() && it!=data.end() && (it-1)->shape>=2 && (it-1)->shape<=4;
+   };
+   auto bridge=[&](double from,double to) {
+     linearizeCubic(from,to,[&](double t){return noteValueAt(data,note,t);},
+       [&](double t,double v){append({t,int(std::lround(v)),0,1});});
+   };
+   // Inserting a point inside a native ease rescales the entire segment.
+   // Reconstruct just the cut portions, retaining all original CC bytes.
+   if(it==data.end() || it->time>a) {
+     guard(a);
+     if(easing())bridge(a,std::min(it->time,b));
+   }
    for(;it!=data.end() && it->time<=b;++it)append({it->time,it->value,it->tension,it->shape,true});
-   if(b>a && (it==data.begin() || (it-1)->time!=b))guard(b);
+   if(b>a && (it==data.begin() || (it-1)->time!=b)) {
+     if(easing() && (it-1)->time>=a && (it-1)->time+1<b) {
+       // The retained CC still owns its native shape up to the next tick.
+       double from=(it-1)->time+1;
+       guard(from);bridge(from,b);
+     }
+     guard(b);
+   }
  };
  copy(note.start,lo-1);
  for(auto b:patch)append(b);

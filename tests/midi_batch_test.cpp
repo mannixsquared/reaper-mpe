@@ -52,6 +52,20 @@ int main() {
  std::stable_sort(audible.begin(),audible.end(),[](auto a,auto b){return a.time<b.time;});
  assert(mpe::channelValueAt(audible,49)==8321 && mpe::channelValueAt(audible,81)==8321);
  assert(mpe::channelValueAt(audible,50)==8192 && mpe::channelValueAt(audible,80)==8533);
+ // Splitting a native curve would otherwise restart its easing at the cut.
+ for(int shape:{2,3,4}) {
+   mpe::Note note{0,1,60,0,1920,true,false};
+   std::vector<mpe::PitchEvent> before{{0,1,8192,shape,0,0,false},{1,1,9216,0,1919,0,false}};
+   auto after=before;
+   std::vector<mpe::Bend> paint{{0.25,8200,0,1},{0.75,8100}};
+   auto patch=mpe::splicePitch(note,before,paint);
+   mpe::patchPitch(after,note,1,patch,mpe::editRange(note,1,paint));
+   std::stable_sort(after.begin(),after.end(),[](auto a,auto b){return a.time<b.time;});
+   assert(after.front().shape==shape && after.size()<100);
+   assert(mpe::channelValueAt(after,480)==8200 && mpe::channelValueAt(after,1440)==8100);
+   for(int tick=0;tick<1920;++tick)if(tick<480 || tick>1440)
+     assert(std::abs(mpe::channelValueAt(after,tick)-mpe::channelValueAt(before,tick))<=1.5);
+ }
  // Re-editing must leave no note-off reset; channel 1 notes and
  // their flags remain byte-for-byte unchanged, even when overlapping.
  auto plain=mpe::RawEvent{50,1,{char(0x90),67,100}};

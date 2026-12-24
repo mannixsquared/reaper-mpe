@@ -164,16 +164,18 @@ struct Editor {
   auto ptr=active();if(!ptr || input.empty() || ptr->end<=ptr->start)return;auto n=*ptr;
   int target=mpe::allocate(n,notes,used);if(target<0){message("No unused MPE member channel is available.");return;}
   auto range=mpe::editRange(n,target,input);
-  auto bends=mpe::splicePitch(n,data(n),input);
+  bool controlled=!vibrato && (handle>=0 || (smooth && !points.empty()));
+  auto bends=controlled ? mpe::midiHandleCurve(input,smooth,n.start,n.end)
+                        : mpe::splicePitch(n,data(n),input);
   if(target!=n.channel)for(auto& b:bends)b.retained=false;
   int expected=int(notes.size());std::vector<char> backup;
   if(!readRaw(backup,expected)){message("Could not obtain a complete MIDI snapshot; no edit made.");return;}
-  auto finalNodes=handle>=0 ? nodes : mpe::handles(bends,20,smooth);
+  auto finalNodes=controlled ? input : mpe::handles(bends,20,smooth);
   Undo_BeginBlock2(project);MIDI_DisableSort(take);bool ok=true;std::vector<char> source=backup,output;
   if(target!=n.channel){bool noSort=true;ok=MIDI_SetNote(take,n.index,nullptr,nullptr,nullptr,nullptr,&target,nullptr,nullptr,&noSort);if(ok)ok=readRaw(source,expected);}
   mpe::CurveState shapedState;shapedState.channel=target;shapedState.pitch=n.pitch;shapedState.start=n.start;shapedState.end=n.end;shapedState.smooth=smooth;shapedState.nodes=finalNodes;
   std::string metadata;
-  if(!vibrato && handle>=0)metadata=shapedState.encode();
+  if(controlled)metadata=shapedState.encode();
   if(vibrato){vibratoState.save(n,target,{depth,rate,start,ramp},bends);metadata=vibratoState.encode();}
   else vibratoState=mpe::VibratoState{};
   if(ok)ok=mpe::replacePitch(source,target,n.start,n.end,n.muted,bends,output,metadata,range) && mpe::validRaw(output,expected);
@@ -187,7 +189,7 @@ struct Editor {
   if(ok) {
    for(auto& note:notes)if(note.index==n.index)note.channel=target;used[target]=true;
    curveStates.erase(std::remove_if(curveStates.begin(),curveStates.end(),[&](auto state){return state.channel==target && state.start==n.start;}),curveStates.end());
-   if(!vibrato && handle>=0)curveStates.push_back(shapedState);
+   if(controlled)curveStates.push_back(shapedState);
    mpe::patchPitch(events,n,target,bends,range);
    mpe::patchPitchInitializations(events,removedResets,addedResets);
    std::stable_sort(events.begin(),events.end(),[](auto a,auto b){return a.time<b.time;});reindex();
@@ -309,7 +311,7 @@ struct Editor {
    auto controlsNow=controls(*n);int nearby=-1;
    for(size_t i=0;i<controlsNow.size();++i){auto b=controlsNow[i];if(std::hypot(p.x-x(n->start+b.fraction*(n->end-n->start)),p.y-y(n->pitch)+(b.value-8192)/8192.0*48*view.rowHeight)<=7){nearby=int(i);break;}}
    if(alt) {
-    if(nearby>0 && nearby+1<int(controlsNow.size())){controlsNow.erase(controlsNow.begin()+nearby);nodes=controlsNow;handle=0;strcpy_s(dragHash,hash);commit(mpe::handleCurve(nodes,smooth));}return true;
+    if(nearby>0 && nearby+1<int(controlsNow.size())){controlsNow.erase(controlsNow.begin()+nearby);nodes=controlsNow;handle=0;strcpy_s(dragHash,hash);commit(nodes);}return true;
    }
    if(nearby>=0){nodes=controlsNow;handle=nearby;press=p;strcpy_s(dragHash,hash);SetCapture(piano);return true;}
    double curveY=y(n->pitch)-(mpe::noteValueAt(data(*n),*n,ppq(p.x))-8192)/8192.0*48*view.rowHeight;
@@ -349,7 +351,7 @@ struct Editor {
   else {double xx=std::clamp(double(p.x),x(n->start),x(n->end));if(!points.empty() && xx==points.back().x)points.back()={xx,double(p.y)};else points.push_back({xx,double(p.y)});if(points.size()>4096){std::vector<mpe::Point> compact;for(size_t i=0;i+1<points.size();i+=2)compact.push_back(points[i]);compact.push_back(points.back());points.swap(compact);}}
   redraw();
  }
- void up() {auto n=active();if(n && (dragging || pending || (vibrato && !points.empty()))){auto bends=handle>=0 ? mpe::handleCurve(nodes,smooth) : drawn(*n);commit(bends);}cancel();if(GetCapture()==piano)ReleaseCapture();redraw();}
+ void up() {auto n=active();if(n && (dragging || pending || (vibrato && !points.empty()))){auto bends=handle>=0 ? nodes : drawn(*n);commit(bends);}cancel();if(GetCapture()==piano)ReleaseCapture();redraw();}
  void flat(){if(active()){strcpy_s(dragHash,hash);commit({{0,8192},{1,8192}});}}
  bool key(UINT key) {
   if(GetKeyState(VK_MENU)<0)return false;

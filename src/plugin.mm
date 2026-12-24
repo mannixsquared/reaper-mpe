@@ -464,7 +464,7 @@ static NSView* asView(HWND handle) {
        if(i==0 || i+1==nodes.size())return;
        nodes.erase(nodes.begin()+i);handleNodes=nodes;handleIndex=0;
        std::strncpy(dragHash,hash,sizeof(dragHash)-1);
-       auto curve=mpe::handleCurve(nodes,smooth);[self commitCurve:curve];return;
+       [self commitCurve:handleNodes];return;
      }
      return;
    }
@@ -580,7 +580,7 @@ static NSView* asView(HWND handle) {
  mpe::PerformanceSpan timing("input.mouseUp");
  if(!dragging && !pendingHandleInsert && !(vibratoTool && !points.empty())) { points.clear(); handleIndex=-1;segmentIndex=-1; handleNodes.clear(); return; }
  auto n=[self selectedNote];
- if(n) { auto bends=handleIndex>=0 ? mpe::handleCurve(handleNodes,smooth) : [self drawnCurve:*n]; if(!bends.empty()) [self commitCurve:bends]; }
+ if(n) { auto bends=handleIndex>=0 ? handleNodes : [self drawnCurve:*n]; if(!bends.empty()) [self commitCurve:bends]; }
  dragging=false; pendingHandleInsert=false; handleIndex=-1;segmentIndex=-1; handleNodes.clear(); points.clear(); [self setNeedsDisplay:YES];
 }
 - (void)commitCurve:(const std::vector<mpe::Bend>&)input {
@@ -593,12 +593,14 @@ static NSView* asView(HWND handle) {
  int target=mpe::allocate(n,notes,used);
  if(target<0) { message("No unused MPE member channel is available for this overlapping note."); return; }
  auto range=mpe::editRange(n,target,input);
- auto bends=mpe::splicePitch(n,n.muted ? allEvents[n.channel] : audibleEvents[n.channel],input);
+ bool controlled=!vibratoTool && (handleIndex>=0 || (smooth && !points.empty()));
+ auto bends=controlled ? mpe::midiHandleCurve(input,smooth,n.start,n.end)
+                       : mpe::splicePitch(n,n.muted ? allEvents[n.channel] : audibleEvents[n.channel],input);
  if(target!=n.channel)for(auto& b:bends)b.retained=false;
  int expectedNotes=int(notes.size());
  std::vector<char> backup;
  if(![self readMidi:backup expectedNotes:expectedNotes]) {message("Could not read a complete, valid MIDI snapshot; no edit made.");return;}
- std::vector<mpe::Bend> committedHandles=handleIndex>=0 ? handleNodes : mpe::handles(bends,20,smooth);
+ std::vector<mpe::Bend> committedHandles=controlled ? input : mpe::handles(bends,20,smooth);
  mpe::measure("midi.undoBegin",[&]{Undo_BeginBlock2(project);});MIDI_DisableSort(take);
  bool ok=true;std::vector<char> source=backup,output;
  if(target!=n.channel) {
@@ -608,7 +610,7 @@ static NSView* asView(HWND handle) {
  }
  mpe::CurveState shapedState;shapedState.channel=target;shapedState.pitch=n.pitch;shapedState.start=n.start;shapedState.end=n.end;shapedState.smooth=smooth;shapedState.nodes=committedHandles;
  std::string metadata;
- if(!vibratoTool && handleIndex>=0)metadata=shapedState.encode();
+ if(controlled)metadata=shapedState.encode();
  if(vibratoTool){vibratoState.save(n,target,{vibratoDepth,vibratoRate,vibratoStart,vibratoRamp},bends);metadata=vibratoState.encode();}
  else vibratoState=mpe::VibratoState{};
  if(ok)ok=mpe::replacePitch(source,target,n.start,n.end,n.muted,bends,output,metadata,range) && mpe::validRaw(output,expectedNotes);
@@ -630,7 +632,7 @@ static NSView* asView(HWND handle) {
    // Patch the in-memory model rather than enumerating the full take on release.
    for(auto& note:notes)if(note.index==n.index)note.channel=target;
    curveStates.erase(std::remove_if(curveStates.begin(),curveStates.end(),[&](auto state){return state.channel==target && state.start==n.start;}),curveStates.end());
-   if(!vibratoTool && handleIndex>=0)curveStates.push_back(shapedState);
+   if(controlled)curveStates.push_back(shapedState);
    used[target]=true;
    mpe::patchPitch(events,n,target,bends,range);
    mpe::patchPitchInitializations(events,removedResets,addedResets);

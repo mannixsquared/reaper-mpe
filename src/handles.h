@@ -52,8 +52,7 @@ inline void moveHandle(std::vector<Bend>& nodes,size_t index,double fraction,int
  }
  nodes[index].value=std::clamp(value,0,16383);
 }
-inline std::vector<Bend> handleCurve(const std::vector<Bend>& nodes,bool smooth) {
- if(nodes.size()<2) return nodes;
+inline std::vector<double> handleSlopes(const std::vector<Bend>& nodes) {
  std::vector<double> slopes(nodes.size(),0);
  for(size_t i=1;i+1<nodes.size();++i) {
    double h0=nodes[i].fraction-nodes[i-1].fraction,h1=nodes[i+1].fraction-nodes[i].fraction;
@@ -61,25 +60,72 @@ inline std::vector<Bend> handleCurve(const std::vector<Bend>& nodes,bool smooth)
    double a=(nodes[i].value-nodes[i-1].value)/h0,b=(nodes[i+1].value-nodes[i].value)/h1;
    if(a*b>0) { double w1=2*h1+h0,w2=h1+2*h0;slopes[i]=(w1+w2)/(w1/a+w2/b); }
  }
+ return slopes;
+}
+inline double handlePitch(const std::vector<Bend>& nodes,const std::vector<double>& slopes,size_t i,bool smooth,double t) {
+ double h=nodes[i+1].fraction-nodes[i].fraction,t2=t*t,t3=t2*t;
+ double value=smooth ? (2*t3-3*t2+1)*nodes[i].value+(t3-2*t2+t)*h*slopes[i]+(-2*t3+3*t2)*nodes[i+1].value+(t3-t2)*h*slopes[i+1] : nodes[i].value+(nodes[i+1].value-nodes[i].value)*t;
+ if(smooth) {
+   double tension=std::clamp(nodes[i].tension,-1.0,1.0),delta=nodes[i+1].value-nodes[i].value;
+   if(delta==0) value+=tension*512*4*t*(1-t);
+   else {
+     double bent=tension>0 ? 1-std::pow(1-t,3) : t*t*t;
+     value+=(nodes[i].value+delta*bent-value)*std::abs(tension);
+   }
+ }
+ return value;
+}
+// Dense samples are for the drag preview and validation of older saved edits.
+inline std::vector<Bend> handleCurve(const std::vector<Bend>& nodes,bool smooth) {
+ if(nodes.size()<2) return nodes;
+ auto slopes=handleSlopes(nodes);
  std::vector<Bend> out;
  for(size_t i=0;i+1<nodes.size();++i) {
    double h=nodes[i+1].fraction-nodes[i].fraction;
    if(h<=0) continue;
    int steps=std::max(2,int(std::ceil(h*512)));
    for(int j=0;j<steps;++j) {
-     double t=double(j)/steps,t2=t*t,t3=t2*t;
-     double value=smooth ? (2*t3-3*t2+1)*nodes[i].value+(t3-2*t2+t)*h*slopes[i]+(-2*t3+3*t2)*nodes[i+1].value+(t3-t2)*h*slopes[i+1] : nodes[i].value+(nodes[i+1].value-nodes[i].value)*t;
-     if(smooth) {
-       double tension=std::clamp(nodes[i].tension,-1.0,1.0),delta=nodes[i+1].value-nodes[i].value;
-       if(delta==0) value+=tension*512*4*t*(1-t);
-       else {
-         double bent=tension>0 ? 1-std::pow(1-t,3) : t*t*t;
-         value+=(nodes[i].value+delta*bent-value)*std::abs(tension);
-       }
-     }
+     double t=double(j)/steps,value=handlePitch(nodes,slopes,i,smooth,t);
      out.push_back({nodes[i].fraction+h*t,std::clamp(int(std::lround(value)),0,16383)});
    }
  }
  out.push_back({nodes.back().fraction,nodes.back().value});return out;
+}
+
+// Compile each handle span independently. A CC shape belongs to the left
+// event. The last event always holds its value until the next note.
+inline std::vector<Bend> midiHandleCurve(const std::vector<Bend>& nodes,bool smooth,double start,double end) {
+ auto timed=ticks(nodes,start,end);
+ if(timed.empty())return {};
+ // Preserve the exact spline tangents unless controls share a MIDI tick.
+ const auto& controls=timed.size()==nodes.size() ? nodes : timed;
+ auto slopes=handleSlopes(controls);
+ std::vector<Bend> out;
+ auto fraction=[&](double tick){return (tick-start)/(end-start);};
+ for(size_t i=0;i+1<timed.size();++i) {
+   auto a=timed[i],b=timed[i+1];
+   double tension=smooth ? a.tension : 0,delta=b.value-a.value;
+   double width=controls[i+1].fraction-controls[i].fraction;
+   int shape=-1;
+   if(delta==0 && tension==0)shape=0;
+   else if(!smooth)shape=1;
+   else if(delta!=0) {
+     if(tension==1)shape=3;
+     else if(tension==-1)shape=4;
+     else if(tension==0 && slopes[i]==0 && slopes[i+1]==0)shape=2;
+     else if(tension==0 && std::abs(width*slopes[i]-delta)<1e-8 && std::abs(width*slopes[i+1]-delta)<1e-8)shape=1;
+   }
+   out.push_back({fraction(a.fraction),a.value,0,shape<0 ? 1 : shape});
+   if(shape>=0)continue;
+   auto pitch=[&](double tick) {
+     double t=(tick-a.fraction)/(b.fraction-a.fraction);
+     return std::clamp(handlePitch(controls,slopes,i,true,t),0.0,16383.0);
+   };
+   linearizeCubic(a.fraction,b.fraction,pitch,[&](double tick,double value) {
+     out.push_back({fraction(tick),int(std::lround(value)),0,1});
+   });
+ }
+ out.push_back({1,timed.back().value});
+ return out;
 }
 }

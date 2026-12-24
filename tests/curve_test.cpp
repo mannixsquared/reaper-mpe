@@ -22,13 +22,15 @@ int main() {
  assert(smooth.front().fraction==0 && smooth.back().fraction==1);
  assert(smooth.front().value==8192 && smooth.back().value==8875);
  for(size_t i=1;i<smooth.size();++i) assert(smooth[i].value>=smooth[i-1].value);
- assert(smooth[2].value-smooth[1].value<3);
+ assert(smooth.size()==4 && smooth[0].shape==0 && smooth[1].shape==2 && smooth[2].shape==0);
+ assert(smooth[1].fraction==0.2 && smooth[2].fraction==0.8);
+ assert(mpe::shaped(0.25,2)==0.15625 && mpe::shaped(0.25,3)==0.578125 && mpe::shaped(0.25,4)==0.015625);
  auto free=mpe::gesture({{20,0},{40,24},{80,-48}},0,100,0,false);
  assert(free.size()==3 && free[1].value<8192 && free.front().fraction==0.2 && free.back().fraction==0.8);
  for(double height:{6.0,12.0,32.0}) {
    auto snap=mpe::gesture({{0,100+height*1.6},{100,100-height*2.7}},0,100,100,true,height,true);
    assert(snap.front().value==7851 && snap.back().value==8704);
-   assert(snap[48].value!=8192); // transition remains continuous
+   assert(snap.size()==2 && snap[0].shape==2); // transition remains continuous
  }
  auto shortCurve=mpe::ticks({{0,8192},{0.1,8200},{0.9,8300},{1,8400}},0,2);
  assert(shortCurve.size()==2 && shortCurve[0].fraction==0 && shortCurve[1].fraction==1 && shortCurve[1].value==8400);
@@ -82,6 +84,38 @@ int main() {
  std::vector<mpe::PitchEvent> savedEvents;for(auto b:mpe::ticks(mpe::handleCurve(saved.nodes,true),0,100))savedEvents.push_back({0,1,b.value,0,b.fraction,0,false});
  assert(loaded.matches({0,1,60,0,100,true,false},savedEvents));savedEvents[1].value++;assert(!loaded.matches({0,1,60,0,100,true,false},savedEvents));
  assert(!loaded.decode(saved.encode().substr(0,20)));
+ // Each native segment needs only its endpoints, even on long notes.
+ for(int shape=1;shape<=4;++shape) {
+   double tension=shape==3 ? 1 : shape==4 ? -1 : 0;
+   auto native=mpe::midiHandleCurve({{0,8192,tension},{1,8704}},shape!=1,100,7780);
+   auto timed=mpe::ticks(native,100,7780);
+   assert(timed.size()==2 && timed[0].shape==shape && timed[1].shape==0);
+   assert(timed[0].fraction==100 && timed[1].fraction==7779);
+ }
+ auto peak=mpe::midiHandleCurve({{0,8000},{0.5,8800},{1,8000}},true,0,960);
+ assert(peak.size()==3 && peak[0].shape==2 && peak[1].shape==2 && peak[2].shape==0);
+ auto tiny=mpe::midiHandleCurve({{0,8192},{0.5,8704},{1,9216}},true,5,6);
+ assert(tiny.size()==1 && tiny.back().value==9216 && tiny.back().shape==0);
+ // Custom tension, level bows and nonzero interior tangents. Compare every
+ // tick with the cubic, then check that native edits invalidate saved handles.
+ for(auto controls:std::vector<std::vector<mpe::Bend>>{
+     {{0,8192,0.4},{1,8704}},{{0,8192,-0.8},{1,8192}},{{0,8192},{0.5,8500},{1,9150}}}) {
+   auto compact=mpe::ticks(mpe::midiHandleCurve(controls,true,0,960),0,960);
+   assert(compact.size()>2 && compact.size()<96);
+   std::vector<mpe::PitchEvent> events;
+   for(auto b:compact)events.push_back({0,1,b.value,b.shape,b.fraction,0,false});
+   auto slopes=mpe::handleSlopes(controls);
+   for(int t=0;t<960;++t) {
+     size_t i=controls.size()==3 && t>=480 ? 1 : 0;
+     double a=controls[i].fraction*960,b=std::min(959.0,controls[i+1].fraction*960);
+     double actual=mpe::channelValueAt(events,t);
+     assert(std::abs(actual-mpe::handlePitch(controls,slopes,i,true,(t-a)/(b-a)))<=1.5);
+   }
+   mpe::CurveState state{1,60,0,960,true,controls};
+   mpe::Note note{0,1,60,0,960,true,false};
+   assert(loaded.decode(state.encode()) && loaded.matches(note,events));
+   events.front().shape=2;assert(!loaded.matches(note,events));
+ }
  // Painting back over time replaces that section; vertical strokes and
  // continued vertical movement past note-off always use the newest value.
  auto back=mpe::gesture({{0,100},{50,90},{90,80},{40,64}},0,100,100,false,12);

@@ -22,12 +22,17 @@ struct CurveState {
  }
  bool matches(const Note& note,const std::vector<PitchEvent>& events) const {
   if(channel!=note.channel || pitch!=note.pitch || start!=note.start || end!=note.end)return false;
-  auto expected=ticks(handleCurve(nodes,smooth),start,end);size_t i=0;
-  for(auto e:events)if(e.channel==channel && e.time>=start && e.time<end) {
-   if(i>=expected.size() || e.time!=expected[i].fraction || e.value!=expected[i].value || e.muted!=note.muted || e.shape!=0)return false;
-   ++i;
-  }
-  return i==expected.size();
+  auto agrees=[&](const std::vector<Bend>& bends) {
+   auto expected=ticks(bends,start,end);size_t i=0;
+   for(auto e:events)if(e.channel==channel && e.time>=start && e.time<end) {
+    if(i>=expected.size() || e.time!=expected[i].fraction || e.value!=expected[i].value ||
+       e.muted!=note.muted || e.shape!=expected[i].shape)return false;
+    ++i;
+   }
+   return i==expected.size();
+  };
+  // Older MPEH1 records used dense square samples. Never rewrite on load.
+  return agrees(midiHandleCurve(nodes,smooth,start,end)) || agrees(handleCurve(nodes,smooth));
  }
 };
 inline std::vector<CurveState> readCurveStates(const std::vector<char>& raw) {

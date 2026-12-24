@@ -256,14 +256,17 @@ int main(int argc,char** argv) { @autoreleasepool {
  assert(undoBegin==5 && undoEnd==5 && editor.subviews.count==1);
  assert(chunkCalls==beforeChunks && enumCalls==beforeEnums+1 && bulkCalls==beforeBulk+1 && singleEventCalls==0 && silentFullBufferReads==1);
  bool moved=false,startFlat=false,endFlat=false;
+ int rampPoints=0;
  for(auto c:ccs)if(c.type==0xE0 && c.channel==1) {
+   ++rampPoints;
+   assert(c.shape==(c.time==299 ? 0 : 1));
    int value=c.a+(c.b<<7);
    if(c.time==240 && value==8704)moved=true;
    if(c.time==100 && value==8192)startFlat=true;
    if(c.time==299 && value==8192)endFlat=true;
  }
 
- assert(moved && startFlat && endFlat);
+ assert(moved && startFlat && endFlat && rampPoints==3);
  // A fresh freehand stroke tracks backwards and then vertical movement past
  // the note's right edge, without entering handle dragging.
  selectNote(view,0);
@@ -353,6 +356,22 @@ int main(int argc,char** argv) { @autoreleasepool {
  assert(stored.depth==35 && stored.rate==5.5 && std::count_if(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);})==1);
  // A direct pitch edit invalidates the saved vibrato layer.
  assert([view handlePitchKey:'0' modifiers:0]);assert(std::none_of(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);}));
+ // A standard Smooth handle edit writes one native CC span. Check the
+ // serialized events and the overlay after reloading the take.
+ assert([view handlePitchKey:'S' modifiers:0]);
+ sendMouse(NSEventTypeLeftMouseDown,NSMakePoint(300,[view yFor:60]));
+ sendMouse(NSEventTypeLeftMouseDragged,NSMakePoint(300,[view yFor:63]));
+ sendMouse(NSEventTypeLeftMouseUp,NSMakePoint(300,[view yFor:63]));
+ int easePoints=0;
+ for(auto c:ccs)if(c.type==0xe0 && c.channel==1) {
+   ++easePoints;
+   assert((c.time==100 && c.shape==2 && c.a+(c.b<<7)==8192) ||
+          (c.time==299 && c.shape==0 && c.a+(c.b<<7)==8704));
+ }
+ assert(easePoints==2);
+ selectNote(view,0);
+ assert([view handlesFor:editable].size()==2);
+ assert([view handlePitchKey:'0' modifiers:0]);
  assert([view handlePitchKey:'F' modifiers:0]);
  // Snap affects the pitch of inserted handles and Freehand samples only.
  auto bendAt=[](int tick) {
