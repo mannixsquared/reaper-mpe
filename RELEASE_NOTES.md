@@ -1,15 +1,20 @@
-REAPER MPE 0.2.0 adds editable vibrato, segment shaping, and a read-only pitch preview to REAPER’s MIDI editor.
+REAPER MPE 0.3.0 lets you repaint part of a pitch curve, snap pitches to semitones and apply vibrato between two handles.
 
-- In Smooth mode, drag a segment up or down to change its curvature while keeping both handles fixed. Double-click to add a handle.
-- Revisit a note’s vibrato to adjust its depth and rate without stacking another pass. Shift-drag to change the start and ramp-in. The take stores the settings for subsequent edits.
-- With MPE editing off, faint pitch curves follow scrolling and zoom while REAPER’s normal note tools stay available.
-- Neutral pitch resets now go at the start of untuned notes on managed channels. Extending a newly edited note holds its final pitch. Redraw an older curve to clear a previous reset if it now falls inside the note.
+## What’s new
 
-Downloads:
+- **Freehand (F)** replaces only the time you draw across. Drag in either direction to touch up a bend. Use **Flat (0)** to reset the whole note.
+- **Snap (N)** rounds Freehand pitches, Smooth stroke endpoints and handle positions to the nearest semitone. It starts off. Toggling it leaves existing MIDI unchanged.
+- **Segment (G)** applies vibrato between the handles around your click. To add vibrato after a bend, double-click in Smooth or Freehand to place a handle where the bend ends, then press **G** and click to its right. Each segment remembers its settings. **V** still applies vibrato to the whole note.
+- **Smoother vibrato** uses linear interpolation between MIDI points. Existing stepped vibrato stays unchanged until you edit it. The editor can read whole-note vibrato settings saved by 0.2.0.
+- **Faint pitch curves** follow active scrolling and zooming at the edit overlay’s refresh rate. The preview skips drawing on takes with no pitch bends or only neutral resets.
 
-- **macOS universal:** Intel and Apple Silicon, macOS 11+. Install `reaper_mpe_editor.dylib` in REAPER's `UserPlugins` folder. Requires js_ReaScriptAPI.
-- **Windows x64 preview:** Windows 10+ and 64-bit REAPER. Install `reaper_mpe_editor.dll` in `UserPlugins`. CI checks the build and shared core behavior. Live Windows REAPER interaction still needs testing.
+Freehand, Smooth and Flat edits remove the note’s editable vibrato settings. Freehand keeps the pitch events outside the stroke.
 
-Restart REAPER, open a MIDI item, and run **MPE: Toggle per-note pitch editing**. Use an MPE lower-zone instrument with a **+/-48 semitone member-channel pitch-bend range**.
+## Installation
 
-This is an early preview. See the included README for current limitations. SHA-256 checksum files accompany both ZIP archives. The macOS binary is ad-hoc signed, not Apple-notarized; Windows binaries are unsigned.
+- **macOS universal** supports Intel and Apple Silicon on macOS 11 or later. Copy `reaper_mpe_editor.dylib` to REAPER’s `UserPlugins` folder. Install js_ReaScriptAPI if needed.
+- **Windows x64 preview** requires 64-bit REAPER on Windows 10 or later. Copy `reaper_mpe_editor.dll` to `UserPlugins`. The Windows build and shared tests run in CI. Live Windows REAPER interaction still needs testing.
+
+Restart REAPER, open a MIDI item and run **MPE: Toggle per-note pitch editing**. Use an MPE lower-zone instrument with a **±48 semitone member-channel pitch-bend range**.
+
+Each ZIP has a SHA-256 checksum file. The macOS plug-in is ad-hoc signed and lacks Apple notarization. The Windows plug-in is unsigned. See the included README for controls and limitations.
