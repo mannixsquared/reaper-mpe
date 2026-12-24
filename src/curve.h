@@ -75,6 +75,9 @@ inline std::vector<Bend> ticks(const std::vector<Bend>& bends,double start,doubl
 }
 struct Note { int index, channel, pitch; double start,end; bool selected,muted; };
 struct PitchEvent { int index,channel,value,shape; double time,tension; bool muted; };
+// REAPER numbers channels from zero. Lower-zone channel 1 carries shared
+// pitch, so it must never supply the baseline for a per-note MPE edit.
+inline bool isMemberChannel(int channel) {return channel>0 && channel<16;}
 inline bool overlaps(const Note& a,const Note& b) { return a.start<b.end && b.start<a.end; }
 inline bool independent(int channel,const Note& note,const std::vector<Note>& notes) {
   for(auto n:notes) if(n.index!=note.index && n.channel==channel && overlaps(n,note)) return false;
@@ -83,7 +86,7 @@ inline bool independent(int channel,const Note& note,const std::vector<Note>& no
 // Reuse the note's existing member channel if independent. Otherwise prefer a
 // completely unused member channel. Never steal a channel from another voice.
 inline int allocate(const Note& note,const std::vector<Note>& notes,const bool used[16]) {
-  if(note.channel>0 && independent(note.channel,note,notes)) return note.channel;
+  if(isMemberChannel(note.channel) && independent(note.channel,note,notes)) return note.channel;
   for(int c=1;c<16;++c) if(!used[c]) return c;
   return -1;
 }

@@ -29,6 +29,15 @@ static ReaProject* project=(ReaProject*)3;
 static bool (*hook)(KbdSectionInfo*,int,int,int,int,HWND);
 static int (*toggle)(int);
 static int registeredCommand=50000;
+static constexpr int previewMain=50002,previewMidi=50003;
+static std::string previewSetting;
+static const char* getExtState(const char* section,const char* key) {
+ assert(!strcmp(section,"REAPER_MPE_Editor") && !strcmp(key,"ShowPitchPreview"));
+ return previewSetting.c_str();
+}
+static void setExtState(const char* section,const char* key,const char* value,bool persist) {
+ assert(persist);getExtState(section,key);previewSetting=value;
+}
 static void (*extensionTimer)();
 static accelerator_register_t* accelerator;
 static double viewLeft=0,viewZoom=1,viewRowHeight=12;
@@ -114,13 +123,19 @@ static int registration(const char* name,void* value) {
  if(!strcmp(name,"-timer"))extensionTimer=nullptr;
  if(!strcmp(name,"accelerator"))accelerator=(accelerator_register_t*)value;
  if(!strcmp(name,"command_id"))return registeredCommand;
- if(!strcmp(name,"custom_action"))return registeredCommand+1;
+ if(!strcmp(name,"custom_action")) {
+   auto action=static_cast<custom_action_register_t*>(value);
+   if(!strcmp(action->idStr,"MPE_TOGGLE_PITCH_PREVIEW")){assert(action->uniqueSectionId==0);return previewMain;}
+   if(!strcmp(action->idStr,"MPE_TOGGLE_PITCH_PREVIEW_MIDI")){assert(action->uniqueSectionId==32060);return previewMidi;}
+   return registeredCommand+1;
+ }
  if(!strcmp(name,"hookcommand2"))hook=(decltype(hook))value;
  if(!strcmp(name,"toggleaction"))toggle=(decltype(toggle))value;
  return 1;
 }
 static void* function(const char* name) {
 #define API(n,f) if(!strcmp(name,n))return (void*)f
+ API("GetExtState",getExtState);API("SetExtState",setExtState);
  API("MIDIEditor_GetActive",getEditor); API("MIDIEditor_GetTake",getTake); API("MIDI_EnumSelNotes",enumSel);
  API("MIDI_GetNote",getNote);API("MIDI_CountEvts",count);API("MIDI_GetCC",getCC);API("MIDI_GetHash",getHash);
  API("MIDI_SetNote",setNote);API("MIDI_InsertCC",insertCC);API("MIDI_DisableSort",disableSort);API("MIDI_Sort",sort);API("Undo_BeginBlock2",begin);API("Undo_EndBlock2",end);
@@ -159,6 +174,7 @@ int main(int argc,char** argv) { @autoreleasepool {
  reaper_plugin_info_t rec{};rec.caller_version=REAPER_PLUGIN_VERSION;rec.Register=registration;rec.GetFunc=function;
  assert(entry(nullptr,&rec)==1 && hook && toggle);
  assert(toggle(registeredCommand)==0);
+ assert(toggle(previewMain)==1 && toggle(previewMidi)==1 && toggle(9999)==-1);
  assert(hook(nullptr,registeredCommand,0,0,0,nullptr));
  assert(editor.subviews.count==1 && toggle(registeredCommand)==1);
  NSView* view=editor.subviews[0];
@@ -450,13 +466,61 @@ int main(int argc,char** argv) { @autoreleasepool {
  NSPoint restoredPosition{};
  [cachedPaths[0] elementAtIndex:0 associatedPoints:&restoredPosition];
  assert(NSEqualPoints(beforeScroll,restoredPosition) && chunkCalls==previewChunks+6);
- [NSGraphicsContext restoreGraphicsState];[bitmap release];[timer release];
  assert(enumCalls==previewEnums && bulkCalls==previewWrites && hashCalls==previewHashes);
+ // A native bend on the lower-zone manager (MIDI channel 1) must not
+ // create a preview path, even alongside visible member-channel curves.
+ notes.push_back({false,false,550,750,0,60,100});
+ ccs.push_back({false,false,550,0xe0,0,0,96,1});
+ ccs.push_back({false,false,700,0xe0,0,0,32});
+ ++revision;assert([view refresh]);
+ [view drawPitchPreview];
+ assert(cachedPaths[0].elementCount==vertices);
+ auto mixedCCs=ccs;
+ ccs.erase(std::remove_if(ccs.begin(),ccs.end(),[](auto cc){return cc.type==0xe0 && cc.channel!=0;}),ccs.end());
+ ++revision;assert([view refresh]);
+ int idleChunks=chunkCalls;
+ [previewTimer fire];
+ assert(chunkCalls==idleChunks && bulkCalls==previewWrites);
+ [NSGraphicsContext restoreGraphicsState];[bitmap release];[timer release];
+ ccs=mixedCCs;++revision;
  // The toggle reuses the same view and restores editing input.
  assert(hook(nullptr,registeredCommand,0,0,0,nullptr));
  assert(editor.subviews.count==1 && editor.subviews[0]==view && toggle(registeredCommand)==1 && [view acceptsFirstResponder]);
+ // Moving a note to an MPE member must not bake in the shared bend.
+ selectNote(view,2);
+ auto neutral=[view handlesFor:mpe::Note{2,0,60,550,750,true,false}];
+ assert(neutral.size()==2 && neutral.front().value==8192 && neutral.back().value==8192);
+ sendMouse(NSEventTypeLeftMouseDown,NSMakePoint(600,[view yFor:60]));
+ sendMouse(NSEventTypeLeftMouseDragged,NSMakePoint(650,[view yFor:63]));
+ sendMouse(NSEventTypeLeftMouseUp,NSMakePoint(650,[view yFor:63]));
+ assert(notes[2].channel>0 && bulkCalls==previewWrites+1);
+ int managerCount=0,memberCount=0;
+ for(auto cc:ccs)if(cc.type==0xe0) {
+   if(cc.channel==0) {
+     ++managerCount;
+     assert(cc.a==0 && ((cc.time==550 && cc.b==96 && cc.shape==1) || (cc.time==700 && cc.b==32 && cc.shape==0)));
+   }
+   if(cc.channel==notes[2].channel) {
+     ++memberCount;
+     if(cc.time<600 || cc.time>650)assert(cc.a==0 && cc.b==64);
+   }
+ }
+ assert(managerCount==2 && memberCount>=4);
  assert(hook(nullptr,registeredCommand,0,0,0,nullptr));
  assert(![view acceptsFirstResponder] && toggle(registeredCommand)==0);
+ // Preview visibility is independent of editing. Disabling it detaches
+ // the passive overlay, and the setting survives a plug-in reload.
+ int beforeToggle=bulkCalls;
+ assert(hook(nullptr,previewMidi,0,0,0,nullptr));
+ assert(toggle(previewMain)==0 && toggle(previewMidi)==0 && previewSetting=="0" && editor.subviews.count==0);
+ assert(entry(nullptr,nullptr)==0 && entry(nullptr,&rec)==1);
+ assert(toggle(previewMain)==0 && toggle(previewMidi)==0);
+ assert(hook(nullptr,registeredCommand,0,0,0,nullptr) && editor.subviews.count==1);
+ assert(hook(nullptr,previewMain,0,0,0,nullptr) && toggle(previewMidi)==1 && previewSetting=="1");
+ assert(hook(nullptr,previewMidi,0,0,0,nullptr) && toggle(registeredCommand)==1);
+ assert([editor.subviews[0] acceptsFirstResponder]);
+ assert(hook(nullptr,registeredCommand,0,0,0,nullptr) && editor.subviews.count==0);
+ assert(toggle(registeredCommand)==0 && bulkCalls==beforeToggle);
  // Native note creation with the overlay off still initializes its channel.
  int undoBeforeNative=undoBegin;
  notes.push_back({false,false,400,500,1,67,100});++revision;
@@ -465,7 +529,9 @@ int main(int argc,char** argv) { @autoreleasepool {
  assert(nativeReset && undoBegin==undoBeforeNative);
  // Moving the native note relocates its tagged reset instead of leaving an
  // audible reset behind in another extended note.
- notes.back().start=420;notes.back().end=520;++revision;
+ // The bulk MIDI write sorts notes by time, including the later channel 1 fixture.
+ auto nativeNote=std::find_if(notes.begin(),notes.end(),[](auto n){return n.start==400 && n.channel==1;});
+ assert(nativeNote!=notes.end());nativeNote->start=420;nativeNote->end=520;++revision;
  std::this_thread::sleep_for(std::chrono::milliseconds(110));extensionTimer();
  bool relocated=false;for(auto c:ccs)if(c.type==0xe0 && c.channel==1){assert(c.time!=400);if(c.time==420 && c.a==0 && c.b==64)relocated=true;}
  assert(relocated);

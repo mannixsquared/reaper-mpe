@@ -1,10 +1,12 @@
 // Windows overlay for the native REAPER piano roll. The parent is subclassed
 // rather than replaced; REAPER still owns note editing, scrolling and painting.
+#define REAPERAPI_WANT_GetPlayStateEx
 #include "reaper_api.h"
 #include <commctrl.h>
 #include <windowsx.h>
 #include <objidl.h>
-#include <gdiplus.h>
+#include "windows_overlay.h"
+#include <cwchar>
 #include "curve.h"
 #include "handles.h"
 #include "curve_state.h"
@@ -16,6 +18,7 @@
 #include "pitch_reset_sync.h"
 #include "pitch_preview.h"
 #include "preview_viewport.h"
+#include "preview_action.h"
 #include <array>
 #include <string>
 #include <vector>
@@ -26,6 +29,7 @@
 static reaper_plugin_info_t* host;
 static HHOOK keyboardHook;
 static ULONG_PTR gdiplusToken;
+static mpe::PreviewAction previewAction;
 static int command,midiCommand;
 static gaccel_register_t action{};
 static custom_action_register_t midiAction{32060,"MPE_DRAW_PITCH_TOGGLE_MIDI","MPE: Toggle per-note pitch editing",nullptr};
@@ -49,6 +53,9 @@ struct Editor {
  int segment=-1;double pressTension=0;std::vector<mpe::CurveState> curveStates;
  bool editing=true,hasPitch=false,previewDirty=true,modelLoaded=false;
  mpe::PreviewViewport previewViewport;
+ mpe::WindowsOverlay overlay;
+ bool dirty=true,fallback=false,wasPlaying=false;
+ DWORD lastRepair=0;
  std::unique_ptr<Gdiplus::GraphicsPath> previewPaths[2];
  int selected=-1,handle=-1,cachedNote=-1,revision=-1;bool cachedSmooth=false;
  double depth=35,rate=5.5,pressDepth=35,pressRate=5.5;
@@ -62,7 +69,10 @@ struct Editor {
  int bottom() const {RECT r{};GetClientRect(piano,&r);return std::max(62,int(r.bottom)-view.lanesHeight-16);}
  const std::vector<mpe::PitchEvent>& data(const mpe::Note& n)const {return n.muted ? allChannels[n.channel] : channels[n.channel];}
  mpe::Note* active() {for(auto& n:notes)if(n.index==selected)return &n;return nullptr;}
- void redraw() {InvalidateRect(piano,nullptr,FALSE);}
+ void redraw() {
+  dirty=true;
+  if(fallback)InvalidateRect(piano,nullptr,FALSE);
+ }
  void reindex() {
   for(auto& c:channels)c.clear();for(auto& c:allChannels)c.clear();
   hasPitch=std::any_of(events.begin(),events.end(),[](auto e){return e.value!=8192;});
@@ -105,7 +115,7 @@ struct Editor {
     bool s,m;double time;int type,ch,a,b;
     if(!MIDI_GetCC(take,i,&s,&m,&time,&type,&ch,&a,&b))continue;
     used[ch]=true;
-    if(type==0xe0){int shape=0;double tension=0;MIDI_GetCCShape(take,i,&shape,&tension);events.push_back({i,ch,a+(b<<7),shape,time,tension,m});}
+    if(type==0xe0 && mpe::isMemberChannel(ch)){int shape=0;double tension=0;MIDI_GetCCShape(take,i,&shape,&tension);events.push_back({i,ch,a+(b<<7),shape,time,tension,m});}
    }
    std::stable_sort(events.begin(),events.end(),[](auto a,auto b){return a.time<b.time;});reindex();
    if(editing) {
@@ -187,7 +197,7 @@ struct Editor {
   if(!ok){revision=-1;hash[0]=0;refresh();message(restored ? "Edit rejected; validated MIDI snapshot restored." : "Restoration could not be verified. Disable MPE editing and use Undo.");}
  }
  void cancel() {points.clear();nodes.clear();handle=-1;segment=-1;dragging=false;pending=false;}
- void paintPreview(HDC dc) {
+ void paintPreview(Gdiplus::Graphics& graphics) {
   if(!hasPitch || view.zoom<=0 || !gdiplusToken)return;
   RECT area{};GetClientRect(piano,&area);
   const int limit=bottom();
@@ -207,46 +217,83 @@ struct Editor {
      });
    previewDirty=false;
   }
-  Gdiplus::Graphics graphics(dc);
-  graphics.SetClip(Gdiplus::Rect(0,62,area.right,std::max(0,limit-62)));
+  graphics.SetClip(Gdiplus::Rect(0,62,area.right,std::max(0,limit-62)),Gdiplus::CombineModeIntersect);
   graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
   Gdiplus::Pen normal(Gdiplus::Color(87,0,0,0)),muted(Gdiplus::Color(46,0,0,0));
   graphics.DrawPath(&normal,previewPaths[0].get());
   graphics.DrawPath(&muted,previewPaths[1].get());
  }
- void paint(HDC dc) {
-  if(!editing){paintPreview(dc);return;}
-  int saved=SaveDC(dc);RECT area{};GetClientRect(piano,&area);IntersectClipRect(dc,0,62,area.right,bottom());
-  HPEN pen=CreatePen(PS_SOLID,2,RGB(0,0,0));auto old=SelectObject(dc,pen);
-  for(auto n:notes) {
+ void paint(Gdiplus::Graphics& graphics,const RECT& area) {
+  if(!editing){paintPreview(graphics);return;}
+  auto saved=graphics.Save();
+  graphics.SetClip(Gdiplus::Rect(0,62,int(area.right),bottom()-62),Gdiplus::CombineModeIntersect);
+  graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+  Gdiplus::Pen pen(Gdiplus::Color(255,0,0,0),1.5f);
+  Gdiplus::SolidBrush white(Gdiplus::Color(255,255,255,255));
+  std::vector<Gdiplus::PointF> line;
+  for(const auto& n:notes) {
    double left=x(n.start),right=x(n.end),base=y(n.pitch);
    if(right<0 || left>area.right || base<62 || base>bottom())continue;
    std::vector<mpe::Bend> preview;
    if(n.index==selected && dragging)preview=handle>=0 ? mpe::handleCurve(nodes,smooth) : drawn(n);
-   bool first=true;
-   auto vertex=[&](double xx,double value){int yy=int(std::lround(base-(value-8192)/8192.0*48*view.rowHeight));if(first){MoveToEx(dc,int(xx),yy,nullptr);first=false;}else LineTo(dc,int(xx),yy);};
+   line.clear();
+   auto vertex=[&](double xx,double value){line.emplace_back(float(xx),float(base-(value-8192)/8192.0*48*view.rowHeight));};
    if(!preview.empty())mpe::drawStroke(n,data(n),preview,area.right,
      [&](double t){return x(t);},[&](double pos){return ppq(pos);},vertex);
-   else {double lo=std::max(0.0,left),hi=std::min(double(area.right),right);int samples=std::clamp(int(hi-lo),2,1600);for(int i=0;i<=samples;++i){double xx=lo+(hi-lo)*i/samples;vertex(xx,mpe::noteValueAt(data(n),n,ppq(xx)));}}
+   else {
+    double lo=std::max(0.0,left),hi=std::min(double(area.right),right);
+    int samples=std::clamp(int(hi-lo),2,1600);
+    for(int i=0;i<=samples;++i){double xx=lo+(hi-lo)*i/samples;vertex(xx,mpe::noteValueAt(data(n),n,ppq(xx)));}
+   }
+   if(line.size()>1)graphics.DrawLines(&pen,line.data(),int(line.size()));
    if(n.index==selected && (!vibrato || segmentVibrato) && (!dragging || handle>=0 || vibrato)) {
-    bool saved=vibrato && !vibratoState.anchors.empty() && vibratoState.channel==n.channel &&
-               vibratoState.pitch==n.pitch && vibratoState.begin==n.start && vibratoState.end==n.end;
-    auto brush=SelectObject(dc,GetStockObject(WHITE_BRUSH));
-    for(auto b:saved ? vibratoState.anchors : controls(n)){int xx=int(x(n.start+b.fraction*(n.end-n.start))),yy=int(base-(b.value-8192)/8192.0*48*view.rowHeight);Ellipse(dc,xx-4,yy-4,xx+5,yy+5);}SelectObject(dc,brush);
+    bool anchored=vibrato && !vibratoState.anchors.empty() && vibratoState.channel==n.channel &&
+                  vibratoState.pitch==n.pitch && vibratoState.begin==n.start && vibratoState.end==n.end;
+    for(auto b:anchored ? vibratoState.anchors : controls(n)) {
+     float xx=float(x(n.start+b.fraction*(n.end-n.start))),yy=float(base-(b.value-8192)/8192.0*48*view.rowHeight);
+     graphics.FillEllipse(&white,xx-4,yy-4,8.f,8.f);
+     graphics.DrawEllipse(&pen,xx-4,yy-4,8.f,8.f);
+    }
    }
   }
-  SelectObject(dc,old);DeleteObject(pen);RestoreDC(dc,saved);
-  RECT toolbar{6,2,624,vibrato ? 56 : 29};HBRUSH bg=CreateSolidBrush(RGB(20,20,20));FillRect(dc,&toolbar,bg);DeleteObject(bg);SetBkMode(dc,TRANSPARENT);
-  auto font=SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));
-  auto label=[&](const char* text,int xx,bool active,int yy=7){SetTextColor(dc,active ? RGB(255,165,0) : RGB(255,255,255));TextOutA(dc,xx,yy,text,int(strlen(text)));};
-  label("Freehand [F]",14,!smooth && !vibrato);label("Smooth [S]",112,smooth && !vibrato);label("Flat [0]",208,false);
-  label("Vibrato [V]",274,vibrato && !segmentVibrato);label("Segment [G]",365,vibrato && segmentVibrato);
-  label("Snap [N]",466,snapPitch);label("Off [Esc]",548,false);
+  graphics.Restore(saved);
+  Gdiplus::SolidBrush background(Gdiplus::Color(255,20,20,20)),accent(Gdiplus::Color(255,255,165,0));
+  graphics.FillRectangle(&background,6,2,618,vibrato ? 54 : 27);
+  Gdiplus::Font font(L"Segoe UI",12.f,Gdiplus::FontStyleRegular,Gdiplus::UnitPixel);
+  graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+  auto label=[&](const wchar_t* text,int xx,bool active,int yy=7){
+   graphics.DrawString(text,-1,&font,Gdiplus::PointF(float(xx),float(yy)),active ? &accent : &white);
+  };
+  label(L"Freehand [F]",14,!smooth && !vibrato);label(L"Smooth [S]",112,smooth && !vibrato);label(L"Flat [0]",208,false);
+  label(L"Vibrato [V]",274,vibrato && !segmentVibrato);label(L"Segment [G]",365,vibrato && segmentVibrato);
+  label(L"Snap [N]",466,snapPitch);label(L"Off [Esc]",548,false);
   if(vibrato){
-   char text[160];snprintf(text,sizeof(text),"%s vibrato / %.1f Hz / %.0f cents / Start %.0f%% / Ramp %.0f%% / Shift-drag for timing",segmentVibrato ? "Segment" : "Note",rate,depth,start*100,ramp*100);
+   wchar_t text[160];
+   std::swprintf(text,160,L"%ls vibrato / %.1f Hz / %.0f cents / Start %.0f%% / Ramp %.0f%% / Shift-drag for timing",segmentVibrato ? L"Segment" : L"Note",rate,depth,start*100,ramp*100);
    label(text,14,false,33);
   }
-  SelectObject(dc,font);
+ }
+ void present() {
+  if(fallback) {
+   // Some host manifests disallow layered child windows. In that case
+   // refresh during transport and once on stop to repair direct DC writes.
+   DWORD now=GetTickCount();
+   if(now-lastRepair<100)return;
+   lastRepair=now;
+   bool playing=(GetPlayStateEx(project)&1)!=0;
+   if((playing || wasPlaying) && (editing || hasPitch))redraw();
+   wasPlaying=playing;
+   return;
+  }
+  if(!dirty)return;
+  dirty=false;
+  RECT area{};GetClientRect(piano,&area);
+  if(!editing && (!hasPitch || view.zoom<=0)){overlay.reset();return;}
+  if(!overlay.present(piano,area.right,area.bottom,[&](Gdiplus::Graphics& graphics){paint(graphics,area);})) {
+   overlay.reset();
+   fallback=true;
+   redraw();
+  }
  }
  bool down(POINT p,bool alt,bool twice) {
   SetFocus(piano);
@@ -333,12 +380,13 @@ static LRESULT CALLBACK keyboard(int code,WPARAM removed,LPARAM param) {
  return CallNextHookEx(keyboardHook,code,removed,param);
 }
 static LRESULT CALLBACK pianoProc(HWND window,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR) {
- if(!editor)return DefSubclassProc(window,msg,w,l);
+ if(!editor || editor->piano!=window)return DefSubclassProc(window,msg,w,l);
  if(msg==WM_TIMER && w==overlayId) {
   const bool tracking=(GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0 && GetAncestor(window,GA_ROOT)==GetForegroundWindow();
   if(editor->editing || (editor->hasPitch && editor->previewViewport.due(tracking))) {
    editor->syncViewport();
   }
+  if(editor && editor->piano==window)editor->present();
   return 0;
  }
  if(msg==WM_MOUSEWHEEL || msg==WM_MOUSEHWHEEL || msg==WM_HSCROLL || msg==WM_VSCROLL) {
@@ -351,9 +399,10 @@ static LRESULT CALLBACK pianoProc(HWND window,UINT msg,WPARAM w,LPARAM l,UINT_PT
   }
   return result;
  }
+ if(msg==WM_SIZE){editor->previewDirty=true;editor->redraw();}
  if(!editor->editing && msg!=WM_PAINT && msg!=WM_NCDESTROY) {
   switch(msg) {
-   case WM_SIZE:editor->previewDirty=true;[[fallthrough]];
+   case WM_SIZE:
    case WM_LBUTTONDOWN:case WM_LBUTTONUP:case WM_RBUTTONUP:
      editor->previewViewport.request();break;
    case WM_MOUSEMOVE:
@@ -363,15 +412,19 @@ static LRESULT CALLBACK pianoProc(HWND window,UINT msg,WPARAM w,LPARAM l,UINT_PT
  }
  switch(msg) {
   case WM_PAINT:{
-   // Blend the preview only where REAPER just repainted the background.
-   HRGN update=editor->editing ? nullptr : CreateRectRgn(0,0,0,0);
-   const bool paint=editor->editing || (update && GetUpdateRgn(window,update,FALSE)>NULLREGION);
+   if(!editor->fallback)return DefSubclassProc(window,msg,w,l);
+   HRGN update=CreateRectRgn(0,0,0,0);
+   const bool paint=update && GetUpdateRgn(window,update,FALSE)>NULLREGION;
    LRESULT result=DefSubclassProc(window,msg,w,l);
-   if(editor && paint) {
+   if(editor && editor->piano==window && editor->fallback && paint) {
     HDC dc=GetDC(window);
     if(dc) {
-     if(update)SelectClipRgn(dc,update);
-     editor->paint(dc);
+     RECT area{};GetClientRect(window,&area);
+     {
+      Gdiplus::Graphics graphics(dc);
+      graphics.SetClip(update);
+      editor->paint(graphics,area);
+     }
      ReleaseDC(window,dc);
     }
    }
@@ -397,6 +450,7 @@ static void refreshToolbars() {
 }
 static void stopEditing() {
  if(!editor || !editor->editing)return;
+ if(!previewAction.enabled){closeEditor();return;}
  editor->editing=false;
  editor->cancel();
  if(GetCapture()==editor->piano)ReleaseCapture();
@@ -404,7 +458,10 @@ static void stopEditing() {
  editor->redraw();
  refreshToolbars();
 }
-static int toggleState(int id){return id==command || id==midiCommand ? (editor && editor->editing ? 1 : 0) : -1;}
+static int toggleState(int id) {
+ if(previewAction.matches(id))return previewAction.enabled;
+ return id==command || id==midiCommand ? (editor && editor->editing ? 1 : 0) : -1;
+}
 static bool attachEditor(HWND window,HWND piano,MediaItem_Take* take,ReaProject* project,bool editing) {
  auto next=std::make_unique<Editor>();
  next->window=window;next->piano=piano;next->take=take;next->project=project;next->editing=editing;
@@ -414,6 +471,11 @@ static bool attachEditor(HWND window,HWND piano,MediaItem_Take* take,ReaProject*
  return true;
 }
 static bool onAction(KbdSectionInfo*,int id,int,int,int,HWND) {
+ if(previewAction.matches(id)) {
+  previewAction.toggle();
+  if(!previewAction.enabled && editor && !editor->editing)closeEditor();
+  return true;
+ }
  if(id!=command && id!=midiCommand)return false;
  if(editor && editor->editing){stopEditing();return true;}
  HWND window=MIDIEditor_GetActive();auto take=window ? MIDIEditor_GetTake(window) : nullptr;HWND piano=window ? GetDlgItem(window,1001) : nullptr;
@@ -441,17 +503,20 @@ static void tick() {
  if(editor && (!valid || editor->window!=window || editor->take!=take || editor->project!=project))closeEditor();
  if(!valid)return;
  if(!editor){
+  if(!previewAction.enabled)return;
   auto piano=GetDlgItem(window,1001);
   if(!piano || !attachEditor(window,piano,take,project,false))return;
  }
  if(!editor->refresh())closeEditor();
 }
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE,reaper_plugin_info_t* rec) {
- if(!rec){if(host)host->Register("-timer",reinterpret_cast<void*>(tick));closeEditor();if(gdiplusToken){Gdiplus::GdiplusShutdown(gdiplusToken);gdiplusToken=0;}if(keyboardHook)UnhookWindowsHookEx(keyboardHook);keyboardHook=nullptr;if(host){host->Register("-hookcommand2",reinterpret_cast<void*>(onAction));host->Register("-toggleaction",reinterpret_cast<void*>(toggleState));host->Register("-gaccel",&action);host->Register("-custom_action",&midiAction);}host=nullptr;return 0;}
+ if(!rec){if(host)host->Register("-timer",reinterpret_cast<void*>(tick));closeEditor();if(gdiplusToken){Gdiplus::GdiplusShutdown(gdiplusToken);gdiplusToken=0;}if(keyboardHook)UnhookWindowsHookEx(keyboardHook);keyboardHook=nullptr;if(host){host->Register("-hookcommand2",reinterpret_cast<void*>(onAction));host->Register("-toggleaction",reinterpret_cast<void*>(toggleState));previewAction.uninstall(host);host->Register("-gaccel",&action);host->Register("-custom_action",&midiAction);}host=nullptr;return 0;}
  if(rec->caller_version!=REAPER_PLUGIN_VERSION || REAPERAPI_LoadAPI(rec->GetFunc))return 0;host=rec;
  Gdiplus::GdiplusStartupInput graphicsInput;
- Gdiplus::GdiplusStartup(&gdiplusToken,&graphicsInput,nullptr);
+ if(Gdiplus::GdiplusStartup(&gdiplusToken,&graphicsInput,nullptr)!=Gdiplus::Ok){host=nullptr;return 0;}
  keyboardHook=SetWindowsHookEx(WH_GETMESSAGE,keyboard,nullptr,GetCurrentThreadId());if(!keyboardHook){if(gdiplusToken)Gdiplus::GdiplusShutdown(gdiplusToken);gdiplusToken=0;host=nullptr;return 0;}
  command=host->Register("command_id",const_cast<char*>("MPE_DRAW_ONE_NOTE"));action.accel.cmd=static_cast<WORD>(command);action.desc="MPE: Toggle per-note pitch editing";
- host->Register("gaccel",&action);midiCommand=host->Register("custom_action",&midiAction);host->Register("hookcommand2",reinterpret_cast<void*>(onAction));host->Register("toggleaction",reinterpret_cast<void*>(toggleState));host->Register("timer",reinterpret_cast<void*>(tick));return 1;
+ host->Register("gaccel",&action);midiCommand=host->Register("custom_action",&midiAction);
+ previewAction.install(host);
+ host->Register("hookcommand2",reinterpret_cast<void*>(onAction));host->Register("toggleaction",reinterpret_cast<void*>(toggleState));host->Register("timer",reinterpret_cast<void*>(tick));return 1;
 }
