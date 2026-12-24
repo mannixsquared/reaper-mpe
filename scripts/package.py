@@ -17,8 +17,7 @@ install = ('Copy reaper_mpe_editor.dylib to REAPER > Options > Show REAPER resou
            'Install js_ReaScriptAPI (for native piano-roll lookup) if missing.\n'
            'Supports Apple Silicon and Intel; macOS 11 or later.\n') if args.platform == 'macos-universal' else (
            'Copy reaper_mpe_editor.dll to REAPER > Options > Show REAPER resource path > UserPlugins.\n'
-           'Requires 64-bit REAPER on Windows 10 or later. No separate Visual C++ runtime is needed.\n'
-           'Windows overlay is a preview: built/tested in CI; live REAPER UI testing is still needed.\n')
+           'Requires 64-bit REAPER on Windows 10 or later. No separate Visual C++ runtime is needed.\n')
 install += ('Restart REAPER. Open a MIDI item and run MPE: Toggle per-note pitch editing.\n'
             'Use an MPE lower-zone instrument with member-channel bend range +/-48 semitones.\n'
             'See README.md for tools, limitations, and uninstall instructions.\n')

@@ -1,6 +1,6 @@
 # REAPER MPE Editor
 
-A C++ REAPER extension for macOS and Windows (Windows UI preview) that draws per-note pitch curves inside REAPER's **existing MIDI editor**. Edit mode stays on across strokes and note selections. No replacement editor or audio effect is involved.
+A C++ REAPER extension for macOS and Windows that draws per-note pitch curves inside REAPER's **existing MIDI editor**. Edit mode stays on across strokes and note selections. No replacement editor or audio effect is involved.
 
 ## Try it
 
@@ -109,7 +109,7 @@ Official Cockos REAPER SDK and WDL headers are downloaded into ignored `third_pa
 
 `Build and release` builds on pushes to `main`, pull requests, version tags and manual dispatch. macOS builds a single ad-hoc signed universal dylib; Windows builds an x64 DLL with a statically linked runtime. Both run the portable engine tests; macOS also runs Cocoa keyboard and mock-host integration tests; Windows verifies DLL loading, exports and clean unload. Native REAPER is not installed on CI runners.
 
-Push a new `v*` tag to publish a GitHub prerelease after both platform jobs pass. Each release contains platform ZIPs, installation instructions, SDK/WDL notices, and SHA-256 checksums. The first release is `v0.1.0`. The Windows overlay draws into a transparent child window so playhead updates can repaint the piano roll independently. If the host cannot create a layered child, the overlay falls back to direct painting with a final redraw on transport stop. Windows CI simulates playhead strips, partial paints and resizing in a native test window. It remains a live-UI preview until tested in Windows REAPER.
+Pushing a new `v*` tag publishes a GitHub prerelease after both platform jobs pass. For a stable release, verify the downloads and mark the release as latest on GitHub. Each release contains platform ZIPs, installation instructions, SDK/WDL notices, and SHA-256 checksums. The first release is `v0.1.0`. The Windows overlay draws into a transparent child window so playhead updates can repaint the piano roll independently. If the host cannot create a layered child, the overlay falls back to direct painting with a final redraw on transport stop. Windows CI simulates playhead strips, partial paints and resizing in a native test window.
 
 CMake build (macOS with CMake or Windows with Visual Studio 2022 C++ tools and CMake):
 
