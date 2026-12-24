@@ -4,6 +4,13 @@ namespace mpe {
 // Reduce MIDI samples to editable anchors, retaining extrema and endpoints.
 inline std::vector<Bend> handles(const std::vector<Bend>& samples,double tolerance=20,bool smooth=false) {
  if(samples.size()<2) return samples;
+ // Local edits can retain an arbitrarily dense imported curve. Bound the
+ // simplifier input without dropping any events from the MIDI write.
+ if(samples.size()>4097) {
+   std::vector<Bend> reduced;reduced.reserve(4097);
+   for(size_t i=0;i<=4096;++i)reduced.push_back(samples[i*(samples.size()-1)/4096]);
+   return handles(reduced,tolerance,smooth);
+ }
  std::vector<bool> keep(samples.size(),false);keep.front()=keep.back()=true;
  std::vector<std::pair<size_t,size_t>> stack{{0,samples.size()-1}};
  while(!stack.empty()) {
@@ -24,7 +31,7 @@ inline std::vector<Bend> handles(const std::vector<Bend>& samples,double toleran
    if(error<=tolerance) index=a;
    if(index!=a) { keep[index]=true;stack.push_back({a,index});stack.push_back({index,b}); }
  }
- std::vector<Bend> out;for(size_t i=0;i<samples.size();++i)if(keep[i])out.push_back(samples[i]);
+ std::vector<Bend> out;for(size_t i=0;i<samples.size();++i)if(keep[i])out.push_back({samples[i].fraction,samples[i].value});
  // A fixed edit budget prevents repeated smooth edits multiplying MIDI
  // samples/handles. The dense MIDI stream is separate from its control polygon.
  if(out.size()>64) {
@@ -73,6 +80,6 @@ inline std::vector<Bend> handleCurve(const std::vector<Bend>& nodes,bool smooth)
      out.push_back({nodes[i].fraction+h*t,std::clamp(int(std::lround(value)),0,16383)});
    }
  }
- out.push_back(nodes.back());return out;
+ out.push_back({nodes.back().fraction,nodes.back().value});return out;
 }
 }

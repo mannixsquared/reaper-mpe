@@ -53,6 +53,7 @@ struct Editor {
  int selected=-1,handle=-1,cachedNote=-1,revision=-1;bool cachedSmooth=false;
  double depth=35,rate=5.5,pressDepth=35,pressRate=5.5;
  double start=0.15,ramp=0.35,pressStart=0.15,pressRamp=0.35;bool timingDrag=false;
+ bool snapPitch=false,segmentVibrato=false;
  mpe::VibratoState vibratoState;
  POINT press{};
  double x(double ppq) const {return view.beats() ? (ppq-view.left)*view.zoom : (MIDI_GetProjTimeFromPPQPos(take,ppq)-MIDI_GetProjTimeFromPPQPos(take,view.left))*view.zoom;}
@@ -76,7 +77,15 @@ struct Editor {
   mpe::ViewState next;
   if(!mpe::parseView(chunk.data(),int(GetMediaItemTakeInfo_Value(take,"IP_TAKENUMBER")),next))return false;
   bool changed=next.left!=view.left || next.zoom!=view.zoom || next.topPitch!=view.topPitch || next.rowHeight!=view.rowHeight || next.timebase!=view.timebase || next.lanesHeight!=view.lanesHeight;
-  view=next;if(changed){previewDirty=true;redraw();}return true;
+  view=next;
+  if(changed) {
+   if(!editing)previewViewport.follow();
+   previewDirty=true;redraw();
+  }
+  return true;
+ }
+ void syncViewport() {
+  if(!layout() && !editing && view.zoom>0){view.zoom=0;redraw();}
  }
  bool refresh() {
   if(!points.empty() || handle>=0)return true;
@@ -102,7 +111,11 @@ struct Editor {
    if(editing) {
     std::vector<char> raw;
     curveStates.clear();
-    if(readRaw(raw,int(notes.size())))curveStates=mpe::readCurveStates(raw);
+    vibratoState=mpe::VibratoState{};
+    if(readRaw(raw,int(notes.size()))) {
+     curveStates=mpe::readCurveStates(raw);
+     if(auto note=active())mpe::readVibratoState(raw,*note,events,vibratoState);
+    }
    }
    strcpy_s(hash,current);redraw();
   }
@@ -121,14 +134,10 @@ struct Editor {
   cachedNodes=mpe::handles(samples,20,smooth);cachedNote=n.index;nodeHash=hash;cachedSmooth=smooth;return cachedNodes;
  }
  std::vector<mpe::Bend> drawn(const mpe::Note& n) {
-  if(vibrato) {
-   double begin=MIDI_GetProjTimeFromPPQPos(take,n.start),end=MIDI_GetProjTimeFromPPQPos(take,n.end);
-   auto result=mpe::vibrato(end-begin,depth,rate,start,ramp);
-   for(auto& b:result) {double t=MIDI_GetPPQPosFromProjTime(take,begin+b.fraction*(end-begin));double base=vibratoState.value(b.fraction);b.value=std::clamp(int(std::lround(base+b.value-8192)),0,16383);b.fraction=std::clamp((t-n.start)/(n.end-n.start),0.0,1.0);}
-   return result;
-  }
+  if(vibrato)return mpe::vibratoCurve(vibratoState,n,{depth,rate,start,ramp},
+    [&](double t){return MIDI_GetProjTimeFromPPQPos(take,t);},[&](double t){return MIDI_GetPPQPosFromProjTime(take,t);});
   std::vector<mpe::Point> timed;for(auto p:points)timed.push_back({ppq(p.x),p.y});
-  return mpe::gesture(timed,n.start,n.end,y(n.pitch),smooth,view.rowHeight);
+  return mpe::gesture(timed,n.start,n.end,y(n.pitch),smooth,view.rowHeight,snapPitch);
  }
  bool readRaw(std::vector<char>& output,int expected) {
   if(rawBuffer.empty())rawBuffer.resize(256*1024);
@@ -139,11 +148,14 @@ struct Editor {
   }
   return false;
  }
- void commit(const std::vector<mpe::Bend>& bends) {
+ void commit(const std::vector<mpe::Bend>& input) {
   char current[128]{};
   if(!ValidatePtr2(project,take,"MediaItem_Take*") || !MIDI_GetHash(take,false,current,sizeof(current)) || strcmp(current,dragHash)){message("MIDI changed during drawing; edit discarded.");cancel();refresh();return;}
-  auto ptr=active();if(!ptr || bends.empty() || ptr->end<=ptr->start)return;auto n=*ptr;
+  auto ptr=active();if(!ptr || input.empty() || ptr->end<=ptr->start)return;auto n=*ptr;
   int target=mpe::allocate(n,notes,used);if(target<0){message("No unused MPE member channel is available.");return;}
+  auto range=mpe::editRange(n,target,input);
+  auto bends=mpe::splicePitch(n,data(n),input);
+  if(target!=n.channel)for(auto& b:bends)b.retained=false;
   int expected=int(notes.size());std::vector<char> backup;
   if(!readRaw(backup,expected)){message("Could not obtain a complete MIDI snapshot; no edit made.");return;}
   auto finalNodes=handle>=0 ? nodes : mpe::handles(bends,20,smooth);
@@ -152,8 +164,9 @@ struct Editor {
   mpe::CurveState shapedState;shapedState.channel=target;shapedState.pitch=n.pitch;shapedState.start=n.start;shapedState.end=n.end;shapedState.smooth=smooth;shapedState.nodes=finalNodes;
   std::string metadata;
   if(!vibrato && handle>=0)metadata=shapedState.encode();
-  if(vibrato){vibratoState.channel=target;vibratoState.pitch=n.pitch;vibratoState.begin=n.start;vibratoState.end=n.end;vibratoState.depth=depth;vibratoState.rate=rate;vibratoState.start=start;vibratoState.ramp=ramp;vibratoState.applied=bends;metadata=vibratoState.encode();}
-  if(ok)ok=mpe::replacePitch(source,target,n.start,n.end,n.muted,bends,output,metadata) && mpe::validRaw(output,expected);
+  if(vibrato){vibratoState.save(n,target,{depth,rate,start,ramp},bends);metadata=vibratoState.encode();}
+  else vibratoState=mpe::VibratoState{};
+  if(ok)ok=mpe::replacePitch(source,target,n.start,n.end,n.muted,bends,output,metadata,range) && mpe::validRaw(output,expected);
  std::vector<mpe::PitchInitialization> removedResets,addedResets;
  if(ok){std::vector<char> initialized;ok=mpe::initializeNotePitch(output,initialized,&removedResets,&addedResets);if(ok)output=std::move(initialized);}
 
@@ -165,8 +178,7 @@ struct Editor {
    for(auto& note:notes)if(note.index==n.index)note.channel=target;used[target]=true;
    curveStates.erase(std::remove_if(curveStates.begin(),curveStates.end(),[&](auto state){return state.channel==target && state.start==n.start;}),curveStates.end());
    if(!vibrato && handle>=0)curveStates.push_back(shapedState);
-   events.erase(std::remove_if(events.begin(),events.end(),[&](auto e){return e.channel==target && e.time>=n.start && e.time<n.end;}),events.end());
-   for(auto b:mpe::ticks(bends,n.start,n.end))events.push_back({-1,target,b.value,0,b.fraction,0,n.muted});
+   mpe::patchPitch(events,n,target,bends,range);
    mpe::patchPitchInitializations(events,removedResets,addedResets);
    std::stable_sort(events.begin(),events.end(),[](auto a,auto b){return a.time<b.time;});reindex();
    MIDI_GetHash(take,false,hash,sizeof(hash));cachedNodes=std::move(finalNodes);cachedNote=n.index;nodeHash=hash;cachedSmooth=smooth;
@@ -213,25 +225,35 @@ struct Editor {
    if(n.index==selected && dragging)preview=handle>=0 ? mpe::handleCurve(nodes,smooth) : drawn(n);
    bool first=true;
    auto vertex=[&](double xx,double value){int yy=int(std::lround(base-(value-8192)/8192.0*48*view.rowHeight));if(first){MoveToEx(dc,int(xx),yy,nullptr);first=false;}else LineTo(dc,int(xx),yy);};
-   if(!preview.empty())for(auto b:preview)vertex(x(n.start+b.fraction*(n.end-n.start)),b.value);
+   if(!preview.empty())mpe::drawStroke(n,data(n),preview,area.right,
+     [&](double t){return x(t);},[&](double pos){return ppq(pos);},vertex);
    else {double lo=std::max(0.0,left),hi=std::min(double(area.right),right);int samples=std::clamp(int(hi-lo),2,1600);for(int i=0;i<=samples;++i){double xx=lo+(hi-lo)*i/samples;vertex(xx,mpe::noteValueAt(data(n),n,ppq(xx)));}}
-   if(n.index==selected && !vibrato && (!dragging || handle>=0)) {
+   if(n.index==selected && (!vibrato || segmentVibrato) && (!dragging || handle>=0 || vibrato)) {
+    bool saved=vibrato && !vibratoState.anchors.empty() && vibratoState.channel==n.channel &&
+               vibratoState.pitch==n.pitch && vibratoState.begin==n.start && vibratoState.end==n.end;
     auto brush=SelectObject(dc,GetStockObject(WHITE_BRUSH));
-    for(auto b:controls(n)){int xx=int(x(n.start+b.fraction*(n.end-n.start))),yy=int(base-(b.value-8192)/8192.0*48*view.rowHeight);Ellipse(dc,xx-4,yy-4,xx+5,yy+5);}SelectObject(dc,brush);
+    for(auto b:saved ? vibratoState.anchors : controls(n)){int xx=int(x(n.start+b.fraction*(n.end-n.start))),yy=int(base-(b.value-8192)/8192.0*48*view.rowHeight);Ellipse(dc,xx-4,yy-4,xx+5,yy+5);}SelectObject(dc,brush);
    }
   }
   SelectObject(dc,old);DeleteObject(pen);RestoreDC(dc,saved);
-  RECT toolbar{6,2,vibrato ? 1000 : 440,29};HBRUSH bg=CreateSolidBrush(RGB(20,20,20));FillRect(dc,&toolbar,bg);DeleteObject(bg);SetBkMode(dc,TRANSPARENT);
+  RECT toolbar{6,2,624,vibrato ? 56 : 29};HBRUSH bg=CreateSolidBrush(RGB(20,20,20));FillRect(dc,&toolbar,bg);DeleteObject(bg);SetBkMode(dc,TRANSPARENT);
   auto font=SelectObject(dc,GetStockObject(DEFAULT_GUI_FONT));
-  auto label=[&](const char* text,int xx,bool active){SetTextColor(dc,active ? RGB(255,165,0) : RGB(255,255,255));TextOutA(dc,xx,7,text,int(strlen(text)));};
-  label("Freehand [F]",14,!smooth && !vibrato);label("Smooth [S]",112,smooth && !vibrato);label("Flat [0]",208,false);label("Vibrato [V]",274,vibrato);label("Off [Esc]",365,false);
-  if(vibrato){char text[160];snprintf(text,sizeof(text),"%.1f Hz / %.0f cents / Start %.0f%% / Ramp %.0f%% / Shift-drag: start/ramp",rate,depth,start*100,ramp*100);label(text,445,false);}SelectObject(dc,font);
+  auto label=[&](const char* text,int xx,bool active,int yy=7){SetTextColor(dc,active ? RGB(255,165,0) : RGB(255,255,255));TextOutA(dc,xx,yy,text,int(strlen(text)));};
+  label("Freehand [F]",14,!smooth && !vibrato);label("Smooth [S]",112,smooth && !vibrato);label("Flat [0]",208,false);
+  label("Vibrato [V]",274,vibrato && !segmentVibrato);label("Segment [G]",365,vibrato && segmentVibrato);
+  label("Snap [N]",466,snapPitch);label("Off [Esc]",548,false);
+  if(vibrato){
+   char text[160];snprintf(text,sizeof(text),"%s vibrato / %.1f Hz / %.0f cents / Start %.0f%% / Ramp %.0f%% / Shift-drag for timing",segmentVibrato ? "Segment" : "Note",rate,depth,start*100,ramp*100);
+   label(text,14,false,33);
+  }
+  SelectObject(dc,font);
  }
  bool down(POINT p,bool alt,bool twice) {
   SetFocus(piano);
-  if(p.y<30 && p.x>=6 && p.x<(vibrato ? 1000 : 440)) {
-   if(p.x<108){smooth=false;vibrato=false;}else if(p.x<204){smooth=true;vibrato=false;}
-   else if(p.x<270){vibrato=false;flat();}else if(p.x<358)vibrato=true;else if(p.x<440){stopEditing();return true;}redraw();return true;
+  if(p.y<30 && p.x>=6 && p.x<624) {
+   UINT tool=p.x<108 ? 'F' : p.x<204 ? 'S' : p.x<270 ? '0' : p.x<358 ? 'V' :
+             p.x<459 ? 'G' : p.x<541 ? 'N' : VK_ESCAPE;
+   return key(tool);
   }
   if(p.y<62 || p.y>=bottom())return false;
   if(GetProjectStateChangeCount(project)!=revision && !refresh())return true;
@@ -251,7 +273,7 @@ struct Editor {
    if(twice && controlsNow.size()<64 && p.x>x(n->start) && p.x<x(n->end)) {
     double f=(ppq(p.x)-n->start)/(n->end-n->start);auto at=std::lower_bound(controlsNow.begin(),controlsNow.end(),f,[](auto b,double t){return b.fraction<t;});
     if((at!=controlsNow.end() && std::abs(at->fraction-f)<0.0001) || (at!=controlsNow.begin() && std::abs((at-1)->fraction-f)<0.0001))return true;
-    int i=int(at-controlsNow.begin()),value=std::clamp(int(std::lround(8192+(y(n->pitch)-p.y)/view.rowHeight/48*8192)),0,16383);controlsNow.insert(at,{f,value});nodes=controlsNow;handle=i;press=p;pending=twice;strcpy_s(dragHash,hash);SetCapture(piano);redraw();return true;
+    int i=int(at-controlsNow.begin()),value=std::clamp(mpe::pitchValue((y(n->pitch)-p.y)/view.rowHeight,snapPitch),0,16383);controlsNow.insert(at,{f,value});nodes=controlsNow;handle=i;press=p;pending=twice;strcpy_s(dragHash,hash);SetCapture(piano);redraw();return true;
    }
   }
   if(alt)return true;
@@ -263,8 +285,9 @@ struct Editor {
   MIDI_GetHash(take,false,hash,sizeof(hash));revision=GetProjectStateChangeCount(project);strcpy_s(dragHash,hash);
   if(vibrato) {
    auto note=active();std::vector<char> raw;if(!readRaw(raw,int(notes.size())))return true;
-   if(mpe::readVibratoState(raw,*note,events,vibratoState)){depth=vibratoState.depth;rate=vibratoState.rate;start=vibratoState.start;ramp=vibratoState.ramp;}
-   else {vibratoState=mpe::VibratoState{};double begin=MIDI_GetProjTimeFromPPQPos(take,note->start),end=MIDI_GetProjTimeFromPPQPos(take,note->end);for(int i=0;i<=4096;++i){double f=i/4096.0,t=MIDI_GetPPQPosFromProjTime(take,begin+f*(end-begin));vibratoState.baseline.push_back({f,int(std::lround(mpe::channelValueAt(data(*note),std::min(t,std::max(note->start,note->end-1)))))});}}
+   auto params=mpe::beginVibrato(vibratoState,raw,*note,data(*note),controls(*note),segmentVibrato,ppq(p.x),{depth,rate,start,ramp},
+     [&](double t){return MIDI_GetProjTimeFromPPQPos(take,t);},[&](double t){return MIDI_GetPPQPosFromProjTime(take,t);});
+   depth=params.depth;rate=params.rate;start=params.start;ramp=params.ramp;
    timingDrag=(GetKeyState(VK_SHIFT)&0x8000)!=0;pressStart=start;pressRamp=ramp;
   }
   press=p;pressDepth=depth;pressRate=rate;points={{double(p.x),double(p.y)}};SetCapture(piano);redraw();return true;
@@ -273,9 +296,9 @@ struct Editor {
   if(points.empty() && handle<0)return;
   if(!dragging && std::hypot(double(p.x-press.x),double(p.y-press.y))<3)return;
   dragging=true;auto n=active();if(!n)return;
-  if(vibrato && timingDrag){start=std::clamp(pressStart+(p.x-press.x)/std::max(1.0,x(n->end)-x(n->start)),0.0,1.0);ramp=std::clamp(pressRamp+(press.y-p.y)/200.0,0.0,1.0);}
+  if(vibrato && timingDrag){start=std::clamp(pressStart+(p.x-press.x)/std::max(1.0,x(n->start+vibratoState.right()*(n->end-n->start))-x(n->start+vibratoState.left()*(n->end-n->start))),0.0,1.0);ramp=std::clamp(pressRamp+(press.y-p.y)/200.0,0.0,1.0);}
   else if(vibrato){depth=std::clamp(pressDepth+(press.y-p.y)/view.rowHeight*100,0.0,200.0);rate=std::clamp(pressRate+(p.x-press.x)/80.0,2.0,10.0);}
-  else if(handle>=0){int value=int(std::lround(8192+(y(n->pitch)-p.y)/view.rowHeight/48*8192));if(segment>=0){double delta=nodes[segment+1].value-nodes[segment].value;nodes[segment].tension=std::clamp(pressTension+(press.y-p.y)/80.0*(delta<0 ? -1 : 1),-1.0,1.0);}else mpe::moveHandle(nodes,handle,(ppq(p.x)-n->start)/(n->end-n->start),value);}
+  else if(handle>=0){int value=mpe::pitchValue((y(n->pitch)-p.y)/view.rowHeight,snapPitch);if(segment>=0){double delta=nodes[segment+1].value-nodes[segment].value;nodes[segment].tension=std::clamp(pressTension+(press.y-p.y)/80.0*(delta<0 ? -1 : 1),-1.0,1.0);}else mpe::moveHandle(nodes,handle,(ppq(p.x)-n->start)/(n->end-n->start),value);}
   else {double xx=std::clamp(double(p.x),x(n->start),x(n->end));if(!points.empty() && xx==points.back().x)points.back()={xx,double(p.y)};else points.push_back({xx,double(p.y)});if(points.size()>4096){std::vector<mpe::Point> compact;for(size_t i=0;i+1<points.size();i+=2)compact.push_back(points[i]);compact.push_back(points.back());points.swap(compact);}}
   redraw();
  }
@@ -285,7 +308,10 @@ struct Editor {
   if(GetKeyState(VK_MENU)<0)return false;
   if(GetKeyState(VK_CONTROL)<0){if(key!='Z')return false;cancel();if(GetKeyState(VK_SHIFT)<0)Undo_DoRedo2(project);else Undo_DoUndo2(project);refresh();return true;}
   if(key==VK_ESCAPE){stopEditing();return true;}
-  if(key=='F'){smooth=false;vibrato=false;}else if(key=='S'){smooth=true;vibrato=false;}else if(key=='V')vibrato=true;else if(key=='0'){vibrato=false;flat();}else return false;redraw();return true;
+  if((!points.empty() || handle>=0) && (key=='V' || key=='G' || key=='F' || key=='S' || key=='0'))return true;
+  if(key=='F'){smooth=false;vibrato=false;}else if(key=='S'){smooth=true;vibrato=false;}else if(key=='V' || key=='G'){vibrato=true;segmentVibrato=key=='G';}
+  else if(key=='N')snapPitch=!snapPitch;
+  else if(key=='0'){vibrato=false;flat();}else return false;redraw();return true;
  }
 };
 static std::unique_ptr<Editor> editor;
@@ -311,14 +337,23 @@ static LRESULT CALLBACK pianoProc(HWND window,UINT msg,WPARAM w,LPARAM l,UINT_PT
  if(msg==WM_TIMER && w==overlayId) {
   const bool tracking=(GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0 && GetAncestor(window,GA_ROOT)==GetForegroundWindow();
   if(editor->editing || (editor->hasPitch && editor->previewViewport.due(tracking))) {
-   if(!editor->layout() && !editor->editing && editor->view.zoom>0){editor->view.zoom=0;editor->redraw();}
+   editor->syncViewport();
   }
   return 0;
+ }
+ if(msg==WM_MOUSEWHEEL || msg==WM_MOUSEHWHEEL || msg==WM_HSCROLL || msg==WM_VSCROLL) {
+  if(editor->editing)editor->cancel();
+  LRESULT result=DefSubclassProc(window,msg,w,l);
+  if(editor && editor->piano==window && (editor->editing || editor->hasPitch)) {
+   if(!editor->editing)editor->previewViewport.follow();
+   editor->syncViewport();
+   if(editor->editing)editor->redraw();
+  }
+  return result;
  }
  if(!editor->editing && msg!=WM_PAINT && msg!=WM_NCDESTROY) {
   switch(msg) {
    case WM_SIZE:editor->previewDirty=true;[[fallthrough]];
-   case WM_MOUSEWHEEL:case WM_MOUSEHWHEEL:case WM_HSCROLL:case WM_VSCROLL:
    case WM_LBUTTONDOWN:case WM_LBUTTONUP:case WM_RBUTTONUP:
      editor->previewViewport.request();break;
    case WM_MOUSEMOVE:
@@ -348,7 +383,6 @@ static LRESULT CALLBACK pianoProc(HWND window,UINT msg,WPARAM w,LPARAM l,UINT_PT
   case WM_MOUSEMOVE:if(GetCapture()==window){editor->move({GET_X_LPARAM(l),GET_Y_LPARAM(l)});return 0;}break;
   case WM_LBUTTONUP:if(GetCapture()==window){editor->up();return 0;}break;
   case WM_CAPTURECHANGED:editor->cancel();editor->redraw();break;
-  case WM_MOUSEWHEEL:case WM_MOUSEHWHEEL:case WM_HSCROLL:case WM_VSCROLL:{editor->cancel();LRESULT result=DefSubclassProc(window,msg,w,l);if(editor){editor->layout();editor->redraw();}return result;}
   case WM_NCDESTROY:closeEditor();break;
  }
  return DefSubclassProc(window,msg,w,l);

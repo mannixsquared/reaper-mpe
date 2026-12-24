@@ -1,6 +1,7 @@
 #include "curve.h"
 #include "handles.h"
 #include "pitch_preview.h"
+#include "preview_viewport.h"
 #include "curve_state.h"
 #include "view_state.h"
 #include <cassert>
@@ -23,7 +24,12 @@ int main() {
  for(size_t i=1;i<smooth.size();++i) assert(smooth[i].value>=smooth[i-1].value);
  assert(smooth[2].value-smooth[1].value<3);
  auto free=mpe::gesture({{20,0},{40,24},{80,-48}},0,100,0,false);
- assert(free.size()==5 && free[2].value<8192);
+ assert(free.size()==3 && free[1].value<8192 && free.front().fraction==0.2 && free.back().fraction==0.8);
+ for(double height:{6.0,12.0,32.0}) {
+   auto snap=mpe::gesture({{0,100+height*1.6},{100,100-height*2.7}},0,100,100,true,height,true);
+   assert(snap.front().value==7851 && snap.back().value==8704);
+   assert(snap[48].value!=8192); // transition remains continuous
+ }
  auto shortCurve=mpe::ticks({{0,8192},{0.1,8200},{0.9,8300},{1,8400}},0,2);
  assert(shortCurve.size()==2 && shortCurve[0].fraction==0 && shortCurve[1].fraction==1 && shortCurve[1].value==8400);
  assert(mpe::ticks({{0,0},{1,16383}},10,10).empty());
@@ -142,6 +148,26 @@ int main() {
      assert(x<=1000 && y==64 && !muted);
    });
  assert(previewVertices==257 && previewStrokes==1);
+ // A wheel event can follow a timer poll in the same frame. Keep checking
+ // through momentum, then resume idle polling after the last layout change.
+ {
+   using namespace std::chrono_literals;
+   mpe::PreviewViewport viewport;
+   auto start=std::chrono::steady_clock::time_point{};
+   assert(viewport.due(false,start));
+   assert(!viewport.due(false,start+1ms));
+   viewport.follow(start+1ms);
+   assert(viewport.due(false,start+1ms));
+   assert(viewport.due(false,start+17ms));
+   viewport.follow(start+100ms);
+   assert(viewport.due(false,start+160ms));
+   assert(!viewport.due(false,start+260ms));
+   assert(viewport.due(false,start+310ms));
+   viewport.request();
+   assert(viewport.due(false,start+311ms));
+   assert(viewport.due(true,start+312ms));
+   assert(viewport.due(true,start+328ms));
+ }
  // Read only the active take's layout; ignore other takes' CC lane heights.
  const std::string chunk="<ITEM\nCFGEDITVIEW 10 0.5 60 12\nCFGEDIT 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0\nVELLANE 128 80 0\nTAKE SEL\nCFGEDITVIEW 20 2 50 16\nCFGEDIT 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 1\nVELLANE 1 90 0\n>\n";
  mpe::ViewState view;

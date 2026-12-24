@@ -15,7 +15,7 @@
 #include <string>
 #include <iostream>
 struct HostNote { bool selected,muted; double start,end; int channel,pitch,velocity; };
-struct HostCC { bool selected,muted; double time; int type,channel,a,b; };
+struct HostCC { bool selected,muted; double time; int type,channel,a,b,shape=0; };
 static std::vector<HostNote> notes;
 static std::vector<HostCC> ccs,snapshotCCs;
 static std::vector<HostNote> snapshotNotes;
@@ -74,7 +74,7 @@ static bool getAll(MediaItem_Take*,char* out,int* size) {
    records.push_back({int64_t(n.start),flags,{char(0x90|n.channel),char(n.pitch),char(n.velocity)}});
    records.push_back({int64_t(n.end),flags,{char(0x80|n.channel),char(n.pitch),char(0)}});
  }
- for(auto c:ccs)records.push_back({int64_t(c.time),static_cast<unsigned char>((c.selected ? 1 : 0)|(c.muted ? 2 : 0)),{char(c.type|c.channel),char(c.a),char(c.b)}});
+ for(auto c:ccs)records.push_back({int64_t(c.time),static_cast<unsigned char>((c.selected ? 1 : 0)|(c.muted ? 2 : 0)|(c.shape<<4)),{char(c.type|c.channel),char(c.a),char(c.b)}});
  records.insert(records.end(),textEvents.begin(),textEvents.end());
  std::stable_sort(records.begin(),records.end(),[](auto a,auto b){return a.time<b.time;});
  std::vector<char> raw;int64_t previous=0;
@@ -101,11 +101,11 @@ static bool setAll(MediaItem_Take*,const char* data,int bytes) {++bulkCalls;asse
    if(type==0x90 && msg[2])nextNotes.push_back({bool(flags&1),bool(flags&2),double(time),-1,channel,msg[1],msg[2]});
    else if(type==0x80 || type==0x90) {
      for(auto& n:nextNotes)if(n.end<0 && n.channel==channel && n.pitch==msg[1]) {n.end=double(time);break;}
-   } else nextCCs.push_back({bool(flags&1),bool(flags&2),double(time),type,channel,msg[1],msg[2]});
+   } else nextCCs.push_back({bool(flags&1),bool(flags&2),double(time),type,channel,msg[1],msg[2],flags>>4});
  }
  textEvents=std::move(nextText);notes=std::move(nextNotes);ccs=std::move(nextCCs);++revision;return true;
 }
-static bool shape(MediaItem_Take*,int,int* s,double* t) { *s=0;*t=0;return true; }
+static bool shape(MediaItem_Take*,int i,int* s,double* t) { *s=ccs.at(i).shape;*t=0;return true; }
 static int undo(ReaProject*) { return 0; }
 static void toolbar(int,int) {}
 static HWND child(HWND,int id) { return id==1001 ? (HWND)editor : nullptr; }
@@ -338,6 +338,61 @@ int main(int argc,char** argv) { @autoreleasepool {
  // A direct pitch edit invalidates the saved vibrato layer.
  assert([view handlePitchKey:'0' modifiers:0]);assert(std::none_of(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);}));
  assert([view handlePitchKey:'F' modifiers:0]);
+ // Snap affects the pitch of inserted handles and Freehand samples only.
+ auto bendAt=[](int tick) {
+   for(auto cc:ccs)if(cc.channel==1 && cc.type==0xe0 && cc.time==tick)return cc.a+(cc.b<<7);
+   return -1;
+ };
+ assert([view handlePitchKey:'N' modifiers:0]);
+ NSPoint middle=NSMakePoint(200,[view yFor:60]-20);
+ sendMouse(NSEventTypeLeftMouseDown,middle,2);
+ sendMouse(NSEventTypeLeftMouseUp,middle,2);
+ assert(bendAt(200)==8533);
+ sendMouse(NSEventTypeLeftMouseDown,NSMakePoint(200,[view yFor:62]));
+ sendMouse(NSEventTypeLeftMouseDragged,NSMakePoint(200,[view yFor:60]-8));
+ sendMouse(NSEventTypeLeftMouseUp,NSMakePoint(200,[view yFor:60]-8));
+ assert(bendAt(200)==8363);
+ auto outside=ccs;
+ sendMouse(NSEventTypeLeftMouseDown,NSMakePoint(175,[view yFor:60]));
+ sendMouse(NSEventTypeLeftMouseDragged,NSMakePoint(145,[view yFor:60]+19));
+ sendMouse(NSEventTypeLeftMouseUp,NSMakePoint(145,[view yFor:60]+19));
+ assert(bendAt(145)==7851 && bendAt(175)==8192);
+ for(auto cc:outside)if(cc.channel==1 && (cc.time<145 || cc.time>175))assert(bendAt(cc.time)==cc.a+(cc.b<<7));
+ assert([view handlePitchKey:'N' modifiers:0]);
+ assert([view handlePitchKey:'0' modifiers:0]);
+ // Split a level pitch with one handle. Segment vibrato must remain local
+ // and reuse the original anchors and baseline after a complete model reload.
+ middle=NSMakePoint(200,[view yFor:60]);
+ sendMouse(NSEventTypeLeftMouseDown,middle,2);
+ sendMouse(NSEventTypeLeftMouseUp,middle,2);
+ assert([view handlesFor:editable].size()==3);
+ assert([view handlePitchKey:'G' modifiers:0]);
+ auto applySegment=[&](int x) {
+   NSPoint p=NSMakePoint(x,[view yFor:60]);
+   sendMouse(NSEventTypeLeftMouseDown,p);
+   sendMouse(NSEventTypeLeftMouseUp,p);
+ };
+ applySegment(240);
+ bool motion=false;
+ for(auto cc:ccs)if(cc.channel==1 && cc.type==0xe0) {
+   if(cc.time<200)assert(cc.shape==0 && bendAt(cc.time)==8192);
+   else if(cc.time<299){assert(cc.shape==1);motion|=bendAt(cc.time)!=8192;}
+   else assert(cc.shape==0 && bendAt(cc.time)==8192);
+ }
+ assert(motion);
+ auto rightHalf=ccs;
+ selectNote(view,0);
+ applySegment(240);
+ assert(rightHalf.size()==ccs.size());
+ for(auto cc:rightHalf)if(cc.channel==1)assert(bendAt(cc.time)==cc.a+(cc.b<<7));
+ applySegment(150);
+ for(auto cc:rightHalf)if(cc.channel==1 && cc.time>=200)assert(bendAt(cc.time)==cc.a+(cc.b<<7));
+ assert(bendAt(200)==8192);
+ auto saved=std::find_if(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);});
+ assert(saved!=textEvents.end() && stored.decode(saved->message,editable));
+ assert(stored.anchors.size()==3 && stored.segments.size()==2);
+ assert([view handlePitchKey:'0' modifiers:0]);
+ assert([view handlePitchKey:'F' modifiers:0]);
  // Escape is consumed before native editor shortcuts. Even auto-repeat after
  // leaving edit mode stays swallowed until key-up. Then native keys resume.
  [timer retain];
@@ -369,7 +424,7 @@ int main(int argc,char** argv) { @autoreleasepool {
  // Simulate a native viewport change with no MIDI/project revision or piano
  // roll input event. The passive timer must discover it and rebuild the path.
  NSTimer* previewTimer=object_getIvar(view,timerIvar);
- assert(previewTimer && previewTimer.valid && previewTimer!=timer);
+ assert(previewTimer && previewTimer.valid && previewTimer!=timer && previewTimer.timeInterval==timer.timeInterval);
  NSPoint beforeScroll{};
  [cachedPaths[0] elementAtIndex:0 associatedPoints:&beforeScroll];
  viewLeft=25;viewZoom=1.5;viewRowHeight=18;
@@ -379,19 +434,24 @@ int main(int argc,char** argv) { @autoreleasepool {
  [cachedPaths[0] elementAtIndex:0 associatedPoints:&afterScroll];
  assert(afterScroll.x==(beforeScroll.x-25)*1.5 && afterScroll.y!=beforeScroll.y);
  assert(chunkCalls==previewChunks+1);
- // A cycle with the same layout can check geometry without invalidating the
- // cached path or touching the MIDI model.
- [previewTimer fire];
- assert(chunkCalls==previewChunks+1);
- std::this_thread::sleep_for(std::chrono::milliseconds(160));
+ // Native scrolling can continue between input events. Advance the timer
+ // without sleeping so a second throttle cannot skip intermediate frames.
+ for(int frame=1;frame<=4;++frame) {
+   viewLeft=25+frame;
+   [previewTimer fire];
+   [view drawPitchPreview];
+   NSPoint position{};
+   [cachedPaths[0] elementAtIndex:0 associatedPoints:&position];
+   assert(position.x==afterScroll.x-frame*viewZoom && position.y==afterScroll.y);
+ }
  viewLeft=0;viewZoom=1;viewRowHeight=12;
  [previewTimer fire];
  [view drawPitchPreview];
  NSPoint restoredPosition{};
  [cachedPaths[0] elementAtIndex:0 associatedPoints:&restoredPosition];
- assert(NSEqualPoints(beforeScroll,restoredPosition) && chunkCalls==previewChunks+2);
+ assert(NSEqualPoints(beforeScroll,restoredPosition) && chunkCalls==previewChunks+6);
  [NSGraphicsContext restoreGraphicsState];[bitmap release];[timer release];
- assert(chunkCalls==previewChunks+2 && enumCalls==previewEnums && bulkCalls==previewWrites && hashCalls==previewHashes);
+ assert(enumCalls==previewEnums && bulkCalls==previewWrites && hashCalls==previewHashes);
  // The toggle reuses the same view and restores editing input.
  assert(hook(nullptr,registeredCommand,0,0,0,nullptr));
  assert(editor.subviews.count==1 && editor.subviews[0]==view && toggle(registeredCommand)==1 && [view acceptsFirstResponder]);

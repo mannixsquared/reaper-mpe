@@ -2,20 +2,19 @@
 #include <chrono>
 
 namespace mpe {
-// REAPER can change the viewport without a project revision or a notification
-// to the piano roll. Poll more slowly when no native gesture is in progress.
+// The host timer already limits polling to one check per frame. Throttle only
+// idle checks, since native scrolling can continue between input events.
 class PreviewViewport {
  using Clock=std::chrono::steady_clock;
- Clock::time_point lastRead=Clock::time_point::min();
- bool requested=true;
+ static constexpr auto idleInterval=std::chrono::milliseconds(150);
+ Clock::time_point nextPoll=Clock::time_point::min();
+ Clock::time_point activeUntil=Clock::time_point::min();
 public:
- void request() {requested=true;}
- bool due(bool tracking) {
-   const auto now=Clock::now();
-   const auto interval=std::chrono::milliseconds(requested || tracking ? 32 : 150);
-   if(lastRead!=Clock::time_point::min() && now-lastRead<interval)return false;
-   lastRead=now;
-   requested=false;
+ void request() {nextPoll=Clock::time_point::min();}
+ void follow(Clock::time_point now=Clock::now()) {activeUntil=now+idleInterval;}
+ bool due(bool tracking,Clock::time_point now=Clock::now()) {
+   if(!tracking && now>=activeUntil && now<nextPoll)return false;
+   nextPoll=now+idleInterval;
    return true;
  }
 };

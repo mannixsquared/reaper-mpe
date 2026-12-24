@@ -33,6 +33,25 @@ int main() {
  }
  assert(bends==2 && controller && otherPitch && off && terminator);
  assert((unsigned char)events[1].message[0]==0xe1); // Initial bend precedes note-on.
+ // A partial stroke preserves flags, attachments, and even muted pitch
+ // events omitted from the audible curve used to construct the preview.
+ auto originalWithMute=originals;
+ originalWithMute.insert(originalWithMute.begin()+4,{35,2,{char(0xe1),0,71}});
+ mpe::Note local{0,1,60,0,100,true,false};
+ std::vector<mpe::PitchEvent> audible{{0,1,8321,5,20,0.25,false}};
+ auto stroke=mpe::gesture({{80,76},{50,100}},0,100,100,false);
+ auto range=mpe::editRange(local,1,stroke);
+ auto joined=mpe::splicePitch(local,audible,stroke);
+ assert(range.first==50 && range.last==80);
+ assert(mpe::replacePitch(encode(originalWithMute),1,0,100,false,joined,result,{},range));
+ auto edited=decode(result);
+ for(auto& old:originalWithMute)assert(std::count_if(edited.begin(),edited.end(),[&](auto e){
+   return e.time==old.time && e.flags==old.flags && e.message==old.message;
+ })==1);
+ mpe::patchPitch(audible,local,1,joined,range);
+ std::stable_sort(audible.begin(),audible.end(),[](auto a,auto b){return a.time<b.time;});
+ assert(mpe::channelValueAt(audible,49)==8321 && mpe::channelValueAt(audible,81)==8321);
+ assert(mpe::channelValueAt(audible,50)==8192 && mpe::channelValueAt(audible,80)==8533);
  // Re-editing must leave no note-off reset; channel 1 notes and
  // their flags remain byte-for-byte unchanged, even when overlapping.
  auto plain=mpe::RawEvent{50,1,{char(0x90),67,100}};
@@ -95,6 +114,9 @@ int main() {
  for(auto b:mpe::ticks(layer.applied,0,100))pitch.push_back({0,1,b.value,0,b.fraction,0,false});
  mpe::VibratoState restored;assert(mpe::readVibratoState(result,note,pitch,restored));
  assert(restored.value(0.5)==8448 && restored.depth==35);
+ std::string legacy=std::string("\xff\x0f" "MPEV1 ",8)+"1 60 0 100 35 5.5 0.15 0.35 2 0 8192 1 8704 2 0 8192 1 8800";
+ assert(restored.decode(legacy,note) && restored.matches(pitch,note));
+ pitch.front().shape=1;assert(!restored.matches(pitch,note));pitch.front().shape=0;
  pitch.front().value++;assert(!mpe::readVibratoState(result,note,pitch,restored));
  assert(!restored.decode(layer.encode().substr(0,20),note));
  source=result;assert(mpe::replacePitch(source,1,0,100,false,{{0,8192},{1,8192}},result));
