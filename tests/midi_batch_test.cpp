@@ -1,4 +1,5 @@
 #include "midi_batch.h"
+#include "handles.h"
 #include "vibrato_state.h"
 #include "note_pitch.h"
 #include <cassert>
@@ -33,15 +34,37 @@ int main() {
  }
  assert(bends==2 && controller && otherPitch && off && terminator);
  assert((unsigned char)events[1].message[0]==0xe1); // Initial bend precedes note-on.
+ // Repeated writes replace the old attachment. The new one must follow
+ // its pitch point immediately, even at a tick shared with a note-on.
+ auto roundTrip=source;
+ for(double q:{-0.375,0.,0.137,1.}) {
+   std::vector<mpe::Bend> pair{{0,8192,q,5},{1,8704}};
+   assert(mpe::replacePitch(roundTrip,1,0,100,false,pair,result));
+   assert(mpe::initializeNotePitch(result,roundTrip));
+   auto raw=decode(roundTrip);int attachments=0,pitches=0;
+   for(size_t i=0;i<raw.size();++i) {
+     if(raw[i].message.size()==3 && (unsigned char)raw[i].message[0]==0xe1)++pitches;
+     if(raw[i].message.find("CCBZ ")==std::string::npos)continue;
+     ++attachments;
+     assert(i && raw[i-1].time==0 && raw[i-1].flags==0x50 && (unsigned char)raw[i-1].message[0]==0xe1);
+     assert(raw[i].time==0 && raw[i].flags==0 && raw[i].message.size()==12);
+     assert(!memcmp(raw[i].message.data(),"\xff\x0f" "CCBZ \0",8));
+     float stored;memcpy(&stored,raw[i].message.data()+8,4);assert(stored==float(q));
+   }
+   assert(pitches==2 && attachments==1);
+   std::vector<mpe::PitchEvent> model;
+   mpe::patchPitch(model,{0,1,60,0,100,true,false},1,pair,{0,99});
+   assert(model.size()==2 && model.front().tension==float(q));
+ }
  // A partial stroke preserves flags, attachments, and even muted pitch
  // events omitted from the audible curve used to construct the preview.
  auto originalWithMute=originals;
  originalWithMute.insert(originalWithMute.begin()+4,{35,2,{char(0xe1),0,71}});
  mpe::Note local{0,1,60,0,100,true,false};
  std::vector<mpe::PitchEvent> audible{{0,1,8321,5,20,0.25,false}};
- auto stroke=mpe::gesture({{80,76},{50,100}},0,100,100,false);
+ auto stroke=mpe::gesture({{80,76},{70,84},{60,92},{50,100}},0,100,100,false);
  auto range=mpe::editRange(local,1,stroke);
- auto joined=mpe::splicePitch(local,audible,stroke);
+ auto joined=mpe::freehandEdit(local,audible,stroke,false);
  assert(range.first==50 && range.last==80);
  assert(mpe::replacePitch(encode(originalWithMute),1,0,100,false,joined,result,{},range));
  auto edited=decode(result);
@@ -52,6 +75,8 @@ int main() {
  std::stable_sort(audible.begin(),audible.end(),[](auto a,auto b){return a.time<b.time;});
  assert(mpe::channelValueAt(audible,49)==8321 && mpe::channelValueAt(audible,81)==8321);
  assert(mpe::channelValueAt(audible,50)==8192 && mpe::channelValueAt(audible,80)==8533);
+ assert(std::abs(mpe::channelValueAt(audible,65)-8362.5)<0.001);
+ assert(std::count_if(audible.begin(),audible.end(),[&](auto e){return range.includes(e.time);})==2);
  // Splitting a native curve would otherwise restart its easing at the cut.
  for(int shape:{2,3,4}) {
    mpe::Note note{0,1,60,0,1920,true,false};

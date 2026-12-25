@@ -26,7 +26,7 @@ inline void patchPitch(std::vector<PitchEvent>& events,const Note& note,int targ
  events.erase(std::remove_if(events.begin(),events.end(),[&](const PitchEvent& e){
    return e.channel==target && range.includes(e.time);
  }),events.end());
- for(auto b:timed)if(!b.retained)events.push_back({-1,target,b.value,b.shape,b.fraction,0,note.muted});
+ for(auto b:timed)if(!b.retained)events.push_back({-1,target,b.value,b.shape,b.fraction,b.shape==5 ? float(b.tension) : 0,note.muted});
 }
 // One pass over the raw event stream replaces a curve. Preserve unrelated
 // event bytes/flags and remove a Bezier attachment only with its deleted bend.
@@ -45,7 +45,7 @@ inline bool replacePitch(const std::vector<char>& source,int channel,double star
    if(message==resetMarker && time>=start && time<end)continue;
    bool attachment=message.size()>=7 && (unsigned char)message[0]==0xff && (unsigned char)message[1]==0x0f && message.compare(2,5,"CCBZ ")==0;
    if(attachment && removed)continue;
-   bool ownMetadata=message.size()>=8 && (unsigned char)message[0]==0xff && (unsigned char)message[1]==0x0f && (message.compare(2,6,"MPEV1 ")==0 || message.compare(2,6,"MPEV2 ")==0 || message.compare(2,6,"MPEH1 ")==0);
+   bool ownMetadata=message.size()>=8 && (unsigned char)message[0]==0xff && (unsigned char)message[1]==0x0f && (message.compare(2,6,"MPEV1 ")==0 || message.compare(2,6,"MPEV2 ")==0 || message.compare(2,6,"MPEH1 ")==0 || message.compare(2,6,"MPEH2 ")==0);
    // The metadata payload starts with the destination member channel.
    if(ownMetadata && time==int64_t(start)) {
      auto prefix=std::to_string(channel)+" ";
@@ -61,6 +61,15 @@ inline bool replacePitch(const std::vector<char>& source,int channel,double star
    if(bend.retained)continue;
    std::string msg{char(0xe0|channel),char(bend.value&127),char((bend.value>>7)&127)};
    events.push_back({int64_t(bend.fraction),static_cast<unsigned char>((muted ? 2 : 0) | (bend.shape<<4)),std::move(msg),true});
+   if(bend.shape==5) {
+     // REAPER associates CCBZ with the immediately preceding CC. Even a
+     // zero-tension Bezier is distinct from a linear CC.
+     if(!std::isfinite(bend.tension) || std::abs(bend.tension)>1)return false;
+     float tension=float(bend.tension);
+     std::string attachment("\xff\x0f" "CCBZ \0",8);
+     attachment.append(reinterpret_cast<const char*>(&tension),sizeof(tension));
+     events.push_back({int64_t(bend.fraction),0,std::move(attachment),true});
+   }
  }
  std::stable_sort(events.begin(),events.end(),[](const RawEvent& a,const RawEvent& b){return a.time!=b.time ? a.time<b.time : a.added && !b.added;});
  result.clear();result.reserve(source.size()+bends.size()*12);int64_t previous=0;

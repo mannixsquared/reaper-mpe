@@ -139,9 +139,7 @@ struct Editor {
   if(handle>=0 && !nodes.empty())return nodes;
   if(cachedNote==n.index && nodeHash==hash && cachedSmooth==smooth && !cachedNodes.empty())return cachedNodes;
   for(const auto& state:curveStates)if(state.matches(n,events)){cachedNodes=state.nodes;cachedNote=n.index;nodeHash=hash;cachedSmooth=smooth;return cachedNodes;}
-  std::vector<mpe::Bend> samples;
-  for(int i=0;i<=512;++i){double f=i/512.0,t=std::min(n.start+f*(n.end-n.start),std::max(n.start,n.end-1));samples.push_back({f,int(std::lround(mpe::channelValueAt(data(n),t)))});}
-  cachedNodes=mpe::handles(samples,20,smooth);cachedNote=n.index;nodeHash=hash;cachedSmooth=smooth;return cachedNodes;
+  cachedNodes=mpe::pitchHandles(data(n),n,smooth);cachedNote=n.index;nodeHash=hash;cachedSmooth=smooth;return cachedNodes;
  }
  std::vector<mpe::Bend> drawn(const mpe::Note& n) {
   if(vibrato)return mpe::vibratoCurve(vibratoState,n,{depth,rate,start,ramp},
@@ -165,12 +163,18 @@ struct Editor {
   int target=mpe::allocate(n,notes,used);if(target<0){message("No unused MPE member channel is available.");return;}
   auto range=mpe::editRange(n,target,input);
   bool controlled=!vibrato && (handle>=0 || (smooth && !points.empty()));
-  auto bends=controlled ? mpe::midiHandleCurve(input,smooth,n.start,n.end)
-                        : mpe::splicePitch(n,data(n),input);
+  bool freehand=!vibrato && !controlled && !points.empty();
+  const auto& original=data(n);
+  auto bends=controlled ? mpe::handleEdit(input,smooth,n,original,segment,target,range)
+                        : freehand ? mpe::freehandEdit(n,original,input,snapPitch)
+                                   : mpe::splicePitch(n,original,input);
   if(target!=n.channel)for(auto& b:bends)b.retained=false;
   int expected=int(notes.size());std::vector<char> backup;
   if(!readRaw(backup,expected)){message("Could not obtain a complete MIDI snapshot; no edit made.");return;}
-  auto finalNodes=controlled ? input : mpe::handles(bends,20,smooth);
+  // Freehand reads its handles from the patched MIDI, just as on reload.
+  std::vector<mpe::Bend> finalNodes;
+  if(controlled)finalNodes=mpe::committedHandles(input,bends);
+  else if(!freehand)finalNodes=mpe::handles(bends,20,smooth);
   Undo_BeginBlock2(project);MIDI_DisableSort(take);bool ok=true;std::vector<char> source=backup,output;
   if(target!=n.channel){bool noSort=true;ok=MIDI_SetNote(take,n.index,nullptr,nullptr,nullptr,nullptr,&target,nullptr,nullptr,&noSort);if(ok)ok=readRaw(source,expected);}
   mpe::CurveState shapedState;shapedState.channel=target;shapedState.pitch=n.pitch;shapedState.start=n.start;shapedState.end=n.end;shapedState.smooth=smooth;shapedState.nodes=finalNodes;
@@ -237,16 +241,13 @@ struct Editor {
    double left=x(n.start),right=x(n.end),base=y(n.pitch);
    if(right<0 || left>area.right || base<62 || base>bottom())continue;
    std::vector<mpe::Bend> preview;
-   if(n.index==selected && dragging)preview=handle>=0 ? mpe::handleCurve(nodes,smooth) : drawn(n);
+   if(n.index==selected && dragging)preview=handle>=0 ? mpe::previewHandles(nodes,smooth,n,data(n),segment) : drawn(n);
    line.clear();
    auto vertex=[&](double xx,double value){line.emplace_back(float(xx),float(base-(value-8192)/8192.0*48*view.rowHeight));};
-   if(!preview.empty())mpe::drawStroke(n,data(n),preview,area.right,
-     [&](double t){return x(t);},[&](double pos){return ppq(pos);},vertex);
-   else {
-    double lo=std::max(0.0,left),hi=std::min(double(area.right),right);
-    int samples=std::clamp(int(hi-lo),2,1600);
-    for(int i=0;i<=samples;++i){double xx=lo+(hi-lo)*i/samples;vertex(xx,mpe::noteValueAt(data(n),n,ppq(xx)));}
-   }
+   auto xFor=[&](double t){return x(t);};
+   auto ppqFor=[&](double pos){return ppq(pos);};
+   if(!preview.empty())mpe::drawStroke(n,data(n),preview,area.right,xFor,ppqFor,vertex);
+   else mpe::drawPitchLine(n,data(n),n.index==selected,std::max(0.0,left),std::min(double(area.right),right),xFor,ppqFor,vertex);
    if(line.size()>1)graphics.DrawLines(&pen,line.data(),int(line.size()));
    if(n.index==selected && (!vibrato || segmentVibrato) && (!dragging || handle>=0 || vibrato)) {
     bool anchored=vibrato && !vibratoState.anchors.empty() && vibratoState.channel==n.channel &&
@@ -308,8 +309,10 @@ struct Editor {
   if(GetProjectStateChangeCount(project)!=revision && !refresh())return true;
   cancel();auto n=active();
   if(n && !vibrato) {
-   auto controlsNow=controls(*n);int nearby=-1;
-   for(size_t i=0;i<controlsNow.size();++i){auto b=controlsNow[i];if(std::hypot(p.x-x(n->start+b.fraction*(n->end-n->start)),p.y-y(n->pitch)+(b.value-8192)/8192.0*48*view.rowHeight)<=7){nearby=int(i);break;}}
+   auto controlsNow=controls(*n);
+   int nearby=mpe::nearestHandle(controlsNow,p.x,p.y,
+     [&](double f){return x(n->start+f*(n->end-n->start));},
+     [&](int value){return y(n->pitch)-(value-8192)/8192.0*48*view.rowHeight;});
    if(alt) {
     if(nearby>0 && nearby+1<int(controlsNow.size())){controlsNow.erase(controlsNow.begin()+nearby);nodes=controlsNow;handle=0;strcpy_s(dragHash,hash);commit(nodes);}return true;
    }
@@ -317,12 +320,13 @@ struct Editor {
    double curveY=y(n->pitch)-(mpe::noteValueAt(data(*n),*n,ppq(p.x))-8192)/8192.0*48*view.rowHeight;
    if(!twice && smooth && std::abs(p.y-curveY)<=7 && p.x>x(n->start) && p.x<x(n->end)) {
     double f=(ppq(p.x)-n->start)/(n->end-n->start);auto at=std::upper_bound(controlsNow.begin(),controlsNow.end(),f,[](double value,auto b){return value<b.fraction;});
-    segment=std::clamp(int(at-controlsNow.begin())-1,0,int(controlsNow.size())-2);nodes=controlsNow;handle=0;pressTension=nodes[segment].tension;press=p;strcpy_s(dragHash,hash);SetCapture(piano);return true;
+    segment=std::clamp(int(at-controlsNow.begin())-1,0,int(controlsNow.size())-2);nodes=controlsNow;handle=0;pressTension=mpe::initialTension(nodes[segment],nodes[segment+1]);press=p;strcpy_s(dragHash,hash);SetCapture(piano);return true;
    }
-   if(twice && controlsNow.size()<64 && p.x>x(n->start) && p.x<x(n->end)) {
-    double f=(ppq(p.x)-n->start)/(n->end-n->start);auto at=std::lower_bound(controlsNow.begin(),controlsNow.end(),f,[](auto b,double t){return b.fraction<t;});
-    if((at!=controlsNow.end() && std::abs(at->fraction-f)<0.0001) || (at!=controlsNow.begin() && std::abs((at-1)->fraction-f)<0.0001))return true;
-    int i=int(at-controlsNow.begin()),value=std::clamp(mpe::pitchValue((y(n->pitch)-p.y)/view.rowHeight,snapPitch),0,16383);controlsNow.insert(at,{f,value});nodes=controlsNow;handle=i;press=p;pending=twice;strcpy_s(dragHash,hash);SetCapture(piano);redraw();return true;
+   if(twice && p.x>x(n->start) && p.x<x(n->end)) {
+    int value=mpe::pitchValue((y(n->pitch)-p.y)/view.rowHeight,snapPitch);
+    int i=mpe::insertHandle(controlsNow,*n,ppq(p.x),value);
+    if(i<0)return true;
+    nodes=controlsNow;handle=i;press=p;pending=true;strcpy_s(dragHash,hash);SetCapture(piano);redraw();return true;
    }
   }
   if(alt)return true;
@@ -347,7 +351,7 @@ struct Editor {
   dragging=true;auto n=active();if(!n)return;
   if(vibrato && timingDrag){start=std::clamp(pressStart+(p.x-press.x)/std::max(1.0,x(n->start+vibratoState.right()*(n->end-n->start))-x(n->start+vibratoState.left()*(n->end-n->start))),0.0,1.0);ramp=std::clamp(pressRamp+(press.y-p.y)/200.0,0.0,1.0);}
   else if(vibrato){depth=std::clamp(pressDepth+(press.y-p.y)/view.rowHeight*100,0.0,200.0);rate=std::clamp(pressRate+(p.x-press.x)/80.0,2.0,10.0);}
-  else if(handle>=0){int value=mpe::pitchValue((y(n->pitch)-p.y)/view.rowHeight,snapPitch);if(segment>=0){double delta=nodes[segment+1].value-nodes[segment].value;nodes[segment].tension=std::clamp(pressTension+(press.y-p.y)/80.0*(delta<0 ? -1 : 1),-1.0,1.0);}else mpe::moveHandle(nodes,handle,(ppq(p.x)-n->start)/(n->end-n->start),value);}
+  else if(handle>=0){int value=mpe::pitchValue((y(n->pitch)-p.y)/view.rowHeight,snapPitch);if(segment>=0)mpe::reshapeSegment(nodes[segment],nodes[segment+1],pressTension,press.y-p.y);else mpe::moveHandle(nodes,*n,handle,ppq(p.x),value);}
   else {double xx=std::clamp(double(p.x),x(n->start),x(n->end));if(!points.empty() && xx==points.back().x)points.back()={xx,double(p.y)};else points.push_back({xx,double(p.y)});if(points.size()>4096){std::vector<mpe::Point> compact;for(size_t i=0;i+1<points.size();i+=2)compact.push_back(points[i]);compact.push_back(points.back());points.swap(compact);}}
   redraw();
  }

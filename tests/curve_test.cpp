@@ -25,8 +25,100 @@ int main() {
  assert(smooth.size()==4 && smooth[0].shape==0 && smooth[1].shape==2 && smooth[2].shape==0);
  assert(smooth[1].fraction==0.2 && smooth[2].fraction==0.8);
  assert(mpe::shaped(0.25,2)==0.15625 && mpe::shaped(0.25,3)==0.578125 && mpe::shaped(0.25,4)==0.015625);
+ // Native REAPER playback samples at 1/4, 1/2 and 3/4 of each CC span.
+ // The first two cases have no neighbours. The last has uneven spacing.
+ auto checkBezier=[](std::vector<mpe::PitchEvent> events,int a,int b,int c) {
+   int tick=1440;
+   for(int expected:{a,b,c}) {
+     double v=mpe::channelValueAt(events,tick);
+     assert(std::abs(v-expected)<1 && v==mpe::valueAt(events,1,tick));
+     tick+=480;
+   }
+ };
+ checkBezier({{0,1,2048,5,960,-0.5,false},{1,1,14336,0,2880,0,false}},9556,12416,13760);
+ checkBezier({{0,1,14336,5,960,0.5,false},{1,1,2048,0,2880,0,false}},13760,12416,9556);
+ checkBezier({{0,1,4096,0,0,0,false},{1,1,6144,5,960,0,false},
+              {2,1,10240,0,2880,0,false},{3,1,10240,0,3360,0,false}},7251,8384,9437);
+ for(int delta:{-1024,1024})for(double tension:{-1.,-0.5,0.,0.5,1.}) {
+   mpe::Note note{0,1,60,0,961,true,false};
+   std::vector<mpe::PitchEvent> data{{0,1,8192,5,0,tension,false},{1,1,8192+delta,0,960,0,false}};
+   auto nodes=mpe::pitchHandles(data,note,true);
+   assert(nodes.size()==2 && nodes[0].shape==5 && nodes[0].tension==tension);
+   auto preview=mpe::previewHandles(nodes,true,note,data);
+   for(auto p:preview)assert(std::abs(p.value-mpe::noteValueAt(data,note,p.fraction*961))<=0.50001);
+   double change=tension==0 ? 0 : tension*40*(delta>0 ? 1 : -1);
+   mpe::reshapeSegment(nodes[0],nodes[1],mpe::initialTension(nodes[0],nodes[1]),change);
+   auto midi=mpe::midiHandleCurve(nodes,true,0,961);
+   assert(midi.size()==2 && midi[0].shape==5 && midi[0].tension==tension/2 && midi[1].shape==0);
+   mpe::CurveState saved{1,60,0,961,true,nodes},restored;
+   assert(restored.decode(saved.encode()) && restored.nodes.front().shape==5);
+   if(tension!=0)assert(!restored.matches(note,data));
+   data[0].tension=tension/2;assert(restored.matches(note,data));
+ }
+ mpe::CurveState old;
+ assert(old.decode(std::string("\xff\x0f" "MPEH1 1 60 0 100 1 2 0 8192 0.4 1 8704 0")));
+ assert(old.nodes[0].shape==0 && old.nodes[0].tension==0.4);
+ mpe::Bend falling{0,8192,-0.75,5};
+ mpe::reshapeSegment(falling,{1,7680},-0.75,60.0+3e-14);
+ assert(falling.shape==5 && falling.tension==0);
+ // An inset CC segment keeps both neighbours and their outgoing shapes.
+ {
+   mpe::Note note{0,1,60,0,961,true,false};
+   std::vector<mpe::PitchEvent> data{{0,1,8192,1,0,0,false},{1,1,8704,5,200,-0.5,false},
+                                     {2,1,8533,5,700,0.5,false},{3,1,8192,0,800,0,false}};
+   auto nodes=mpe::pitchHandles(data,note,true);
+   assert(nodes.size()==5 && nodes[1].tension==-0.5 && nodes[2].tension==0.5);
+   mpe::reshapeSegment(nodes[1],nodes[2],-0.5,60);
+   auto preview=mpe::previewHandles(nodes,true,note,data,1);
+   mpe::PitchRange range{0,960};
+   auto edit=mpe::handleEdit(nodes,true,note,data,1,1,range);
+   assert(range.first==200 && range.last==200 && edit.size()==2 && edit.back().retained);
+   mpe::patchPitch(data,note,1,edit,range);
+   std::sort(data.begin(),data.end(),[](auto a,auto b){return a.time<b.time;});
+   assert(data.size()==4 && data[0].shape==1 && data[1].tension==0.25 && data[2].tension==0.5);
+   for(auto p:preview)assert(std::abs(p.value-mpe::noteValueAt(data,note,p.fraction*961))<=0.50001);
+ }
  auto free=mpe::gesture({{20,0},{40,24},{80,-48}},0,100,0,false);
  assert(free.size()==3 && free[1].value<8192 && free.front().fraction==0.2 && free.back().fraction==0.8);
+ {
+   mpe::Note note{0,1,60,100,1100,true,false};
+   std::vector<mpe::Bend> ramp,wave;
+   for(int i=0;i<=1000;++i) {
+     ramp.push_back({i/1000.,8192+i,0,1});
+     wave.push_back({i/1000.,8192+int(std::round(512*std::sin(i*0.0062831853))),0,1});
+   }
+   auto line=mpe::freehandEdit(note,{},ramp,false);
+   assert(line.size()==2 && line.front().shape==1 && line.back().shape==0);
+   assert(line.front().value==8192 && line.back().value==9192);
+   auto fit=mpe::freehandEdit(note,{},wave,false);
+   assert(fit.size()>2 && fit.size()<=64);
+   std::vector<mpe::PitchEvent> events;
+   mpe::patchPitch(events,note,1,fit,{100,1099});
+   for(auto b:mpe::ticks(wave,100,1100))
+     assert(std::abs(mpe::channelValueAt(events,b.fraction)-b.value)<=4.00001);
+   assert(mpe::pitchHandles(events,note,false).size()==events.size());
+   auto steps=mpe::freehandEdit(note,{},{{0,8192},{.1,8192},{.2,8363},{.3,8363},
+                                         {.4,8192},{.7,8192},{1,8192}},true);
+   assert(steps.size()==4 && steps[1].fraction==.2 && steps[2].fraction==.4 && steps.back().fraction==1);
+   for(auto b:steps)assert(b.shape==0);
+   // Reduce small jitter on a busy stroke, but preserve large excursions
+   // even if the editor cannot display a handle at each one.
+   for(size_t i=0;i<wave.size();++i)wave[i].value=8192+int(i)+(i%2 ? 8 : 0);
+   assert(mpe::freehandEdit(note,{},wave,false).size()==2);
+   for(size_t i=0;i<wave.size();++i)wave[i].value=i%2 ? 8363 : 8192;
+   assert(mpe::freehandEdit(note,{},wave,true).size()==1000);
+   auto busy=mpe::freehandEdit(note,{},wave,false);
+   assert(busy.size()>64);
+   events.clear();
+   mpe::patchPitch(events,note,1,busy,{100,1099});
+   assert(mpe::pitchHandles(events,note,false).size()<=64);
+   for(auto b:mpe::ticks(wave,100,1100))
+     assert(std::abs(mpe::channelValueAt(events,b.fraction)-b.value)<=4.00001);
+   auto vertical=mpe::gesture({{50,0},{50,-12}},0,100,0,false);
+   auto spot=mpe::ticks(mpe::freehandEdit(note,{},vertical,false),100,1100);
+   assert(spot.size()==5 && spot[2].fraction==600 && spot[2].value==8363);
+   assert(spot[1].fraction==599 && spot[3].fraction==601 && spot[1].value==8192 && spot[3].value==8192);
+ }
  for(double height:{6.0,12.0,32.0}) {
    auto snap=mpe::gesture({{0,100+height*1.6},{100,100-height*2.7}},0,100,100,true,height,true);
    assert(snap.front().value==7851 && snap.back().value==8704);
@@ -49,7 +141,8 @@ int main() {
  auto nodes=mpe::handles({{0,8192},{0.25,8192},{0.5,8192},{1,8192}});
  assert(nodes.size()==2);
  nodes.insert(nodes.begin()+1,{0.5,8192});
- mpe::moveHandle(nodes,1,0.7,8704);
+ mpe::Note span{0,1,60,0,100,true,false};
+ mpe::moveHandle(nodes,span,1,70,8704);
  for(bool smoothHandles:{false,true}) {
    auto arch=mpe::handleCurve(nodes,smoothHandles);
    assert(arch.front().value==8192 && arch.back().value==8192);
@@ -57,9 +150,44 @@ int main() {
    for(auto b:arch) { assert(b.value>=8192 && b.value<=8704); if(b.fraction==0.7 && b.value==8704)foundPeak=true; }
    assert(foundPeak);
  }
- mpe::moveHandle(nodes,0,0.2,-100);assert(nodes.front().fraction==0 && nodes.front().value==0);
- mpe::moveHandle(nodes,2,0.4,20000);assert(nodes.back().fraction==1 && nodes.back().value==16383);
- mpe::moveHandle(nodes,1,2,8000);assert(nodes[1].fraction<1 && nodes[1].fraction>0);
+ mpe::moveHandle(nodes,span,0,20,-100);assert(nodes.front().fraction==0 && nodes.front().value==0);
+ mpe::moveHandle(nodes,span,2,40,20000);assert(nodes.back().fraction==1 && nodes.back().value==16383);
+ mpe::moveHandle(nodes,span,1,200,8000);assert(nodes[1].fraction==0.98);
+ // A vertical alignment used to round both neighbours onto the same
+ // timestamp. Check the drag preview and the data reloaded after release.
+ for(bool smoothMode:{false,true})for(int length:{4,200,960,7680,24000}) {
+   mpe::Note note{0,1,60,120,120.0+length,true,false};
+   std::vector<mpe::Bend> points{{0,8192},{0.25,8400},{0.5,8800},{1,8100}};
+   const double middle=120+length/2;
+   mpe::moveHandle(points,note,1,middle,9300);
+   mpe::moveHandle(points,note,1,middle+100,9500);
+   assert(points[1].value==9500 && points[2].value==8800);
+   assert(mpe::insertHandle(points,note,middle-0.5,9400)==-1);
+   auto preview=mpe::previewHandles(points,smoothMode,note,{});
+   for(int pitch:{9500,8800})assert(std::any_of(preview.begin(),preview.end(),[&](auto p){return p.value==pitch;}));
+   auto written=mpe::midiHandleCurve(points,smoothMode,note.start,note.end);
+   std::vector<mpe::PitchEvent> data;
+   mpe::patchPitch(data,note,1,written,{note.start,note.end-1});
+   assert(data.size()==4 && data[1].time==middle-1 && data[2].time==middle);
+   assert(data[1].value==9500 && data[2].value==8800);
+   std::vector<double> visible;
+   mpe::drawPitchLine(note,data,true,0,5,[&](double t){return (t-120)*5/length;},
+     [&](double x){return 120+x*length/5;},[&](double,double value){visible.push_back(value);});
+   for(int pitch:{9500,8800})assert(std::find(visible.begin(),visible.end(),pitch)!=visible.end());
+   auto restored=mpe::pitchHandles(data,note,smoothMode);
+   assert(restored.size()==4);
+   mpe::moveHandle(restored,note,2,note.start,8900);
+   auto timed=mpe::ticks(restored,note.start,note.end);
+   assert(timed.size()==4 && timed[2].fraction==middle && timed[2].value==8900);
+   mpe::moveHandle(restored,note,1,note.start,8500);
+   mpe::moveHandle(restored,note,2,note.end,8600);
+   timed=mpe::ticks(restored,note.start,note.end);
+   assert(timed.size()==4 && timed[1].fraction==note.start+1 && timed[2].fraction==note.end-2);
+ }
+ std::vector<mpe::Bend> tight{{0,8192},{1,8192}};
+ assert(mpe::insertHandle(tight,{0,1,60,0,2,true,false},1,8193)==-1 && tight.size()==2);
+ assert(mpe::insertHandle(tight,span,99.8,8193)==1 && tight[1].fraction==0.98);
+ assert(mpe::nearestHandle(tight,100,0,[](double f){return f*100;},[](int v){return v-8192;})==2);
  // Segment curvature morphs from slow start to smooth in/out to fast
  // start while retaining anchors, neighbouring segments and a fixed budget.
  for(int direction:{-1,1}) {
@@ -96,11 +224,10 @@ int main() {
  assert(peak.size()==3 && peak[0].shape==2 && peak[1].shape==2 && peak[2].shape==0);
  auto tiny=mpe::midiHandleCurve({{0,8192},{0.5,8704},{1,9216}},true,5,6);
  assert(tiny.size()==1 && tiny.back().value==9216 && tiny.back().shape==0);
- // Custom tension, level bows and nonzero interior tangents. Compare every
- // tick with the cubic, then check that native edits invalidate saved handles.
+ // Older sampled curves still recover their original editable handles.
  for(auto controls:std::vector<std::vector<mpe::Bend>>{
      {{0,8192,0.4},{1,8704}},{{0,8192,-0.8},{1,8192}},{{0,8192},{0.5,8500},{1,9150}}}) {
-   auto compact=mpe::ticks(mpe::midiHandleCurve(controls,true,0,960),0,960);
+   auto compact=mpe::ticks(mpe::midiHandleCurve(controls,true,0,960,mpe::CurveFormat::LegacySampled),0,960);
    assert(compact.size()>2 && compact.size()<96);
    std::vector<mpe::PitchEvent> events;
    for(auto b:compact)events.push_back({0,1,b.value,b.shape,b.fraction,0,false});
@@ -115,6 +242,47 @@ int main() {
    mpe::Note note{0,1,60,0,960,true,false};
    assert(loaded.decode(state.encode()) && loaded.matches(note,events));
    events.front().shape=2;assert(!loaded.matches(note,events));
+ }
+ // Four descending handles, with an explicitly shaped first span and two
+ // smooth joins. The drag preview, native CC lane and reloaded model agree.
+ {
+   mpe::Note note{0,1,48,0,960,true,false};
+   std::vector<mpe::Bend> nodes{{0,8192,0.55,5},{0.43,7168},{0.76,6741},{1,5461}};
+   auto toEvents=[&](const std::vector<mpe::Bend>& bends) {
+     std::vector<mpe::PitchEvent> events;
+     mpe::patchPitch(events,note,1,bends,{0,959});
+     return events;
+   };
+   auto legacy=toEvents(mpe::midiHandleCurve(nodes,true,0,960,mpe::CurveFormat::LegacySampled));
+   mpe::CurveState state{1,48,0,960,true,nodes};
+   assert(legacy.size()>4 && state.matches(note,legacy));
+   mpe::PitchRange range{0,959};
+   auto sparse=mpe::handleEdit(nodes,true,note,legacy,0,1,range);
+   assert(range.last==959 && sparse.size()==4);
+   auto events=toEvents(sparse);
+   assert(events[0].time==0 && events[1].time==413 && events[2].time==730 && events[3].time==959);
+   for(size_t i=0;i<4;++i) {
+     assert(events[i].value==nodes[i].value);
+     assert(events[i].shape==(i==3 ? 0 : 5));
+   }
+   assert(events[0].tension==float(0.55));
+   for(auto p:mpe::previewHandles(nodes,true,note,legacy))
+     assert(std::abs(p.value-mpe::noteValueAt(events,note,p.fraction*960))<=0.50001);
+   state.nodes=mpe::committedHandles(nodes,sparse);
+   assert(loaded.decode(state.encode()) && loaded.matches(note,events));
+   events[2].tension=-0.375;
+   assert(!loaded.matches(note,events));
+   auto native=mpe::pitchHandles(events,note,true);
+   assert(native.size()==4 && native[2].tension==-0.375);
+   mpe::moveHandle(native,note,1,317,7380);
+   auto moved=mpe::midiHandleCurve(native,true,0,960);
+   assert(moved.size()==4 && moved[2].tension==-0.375);
+   native.erase(native.begin()+1);
+   assert(mpe::midiHandleCurve(native,true,0,960).size()==3);
+   auto bow=mpe::midiHandleCurve({{0,8192,-0.75},{1,8192}},true,0,960);
+   assert(bow.size()==3 && bow[1].value==7808 && bow[0].shape==2 && bow[1].shape==2);
+   auto level=toEvents(mpe::midiHandleCurve({{0,8192},{0.25,8192},{0.5,8192},{1,8192}},true,0,960));
+   assert(mpe::pitchHandles(level,note,true).size()==4);
  }
  // Painting back over time replaces that section; vertical strokes and
  // continued vertical movement past note-off always use the newest value.
@@ -136,7 +304,7 @@ int main() {
  for(int i=0;i<=512;++i)complex.push_back({i/512.0,int(8192+1000*std::sin(i*0.4))});
  for(int i=0;i<30;++i) {
    auto controls=mpe::handles(complex,20,true);assert(controls.size()<=64);
-   mpe::moveHandle(controls,controls.size()/2,0.5,9000);
+   mpe::moveHandle(controls,mpe::Note{0,1,60,0,512,true,false},controls.size()/2,256,9000);
    complex=mpe::handleCurve(controls,true);assert(complex.size()<=600);
  }
  // Independent MPE notes stay on their channel on repeat edits, including

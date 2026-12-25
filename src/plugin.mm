@@ -216,15 +216,7 @@ static NSView* asView(HWND handle) {
    cachedHandles=state.nodes;cachedHandleNote=note.index;cachedHandleHash=hash;cachedHandleSmooth=smooth;return cachedHandles;
  }
  const auto& data=note.muted ? allEvents[note.channel] : audibleEvents[note.channel];
- if(note.end<=note.start) return {};
- // Bounded sampling keeps handle extraction independent of accumulated MIDI
- // density. Cache this result; never simplify MIDI on every drag/paint frame.
- std::vector<mpe::Bend> samples;
- for(int i=0;i<=512;++i) {
-   double f=i/512.0,t=note.start+f*(note.end-note.start);
-   samples.push_back({f,int(std::lround(mpe::channelValueAt(data,std::min(t,std::max(note.start,note.end-1)))))});
- }
- cachedHandles=mpe::handles(samples,20,smooth);
+ cachedHandles=mpe::pitchHandles(data,note,smooth);
  cachedHandleNote=note.index;cachedHandleHash=hash;cachedHandleSmooth=smooth;
  return cachedHandles;
 }
@@ -364,27 +356,19 @@ static NSView* asView(HWND handle) {
    [[NSColor colorWithCalibratedWhite:1 alpha:active ? 0.5 : 0.18] setStroke];
    NSBezierPath* zero=[NSBezierPath bezierPath]; [zero moveToPoint:NSMakePoint(left,base)]; [zero lineToPoint:NSMakePoint(right,base)]; [zero stroke];
    std::vector<mpe::Bend> preview;
-   if(active && dragging) preview=handleIndex>=0 ? mpe::handleCurve(handleNodes,smooth) : [self drawnCurve:n];
+   if(active && dragging) preview=handleIndex>=0 ? mpe::previewHandles(handleNodes,smooth,n,n.muted ? allEvents[n.channel] : audibleEvents[n.channel],segmentIndex) : [self drawnCurve:n];
    NSBezierPath* path=[NSBezierPath bezierPath];
-   auto add=[&](double x,double value,bool first) {
+   bool first=true;
+   auto vertex=[&](double x,double value) {
      NSPoint p=NSMakePoint(x,base-(value-8192)/8192.0*48*view.rowHeight);
      if(first) [path moveToPoint:p]; else [path lineToPoint:p];
+     first=false;
    };
-   if(!preview.empty()) {
-     bool first=true;
-     mpe::drawStroke(n,n.muted ? allEvents[n.channel] : audibleEvents[n.channel],preview,self.bounds.size.width,
-       [&](double ppq){return [self xFor:ppq];},
-       [&](double x){return view.beats() ? view.left+x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+x/view.zoom);},
-       [&](double x,double value){add(x,value,first);first=false;});
-   } else {
-     double visibleLeft=std::max(0.0,left), visibleRight=std::min(self.bounds.size.width,right);
-     int samples=std::clamp(int(visibleRight-visibleLeft),2,1600);
-     for(int i=0;i<=samples;++i) {
-       double x=visibleLeft+(visibleRight-visibleLeft)*i/samples;
-       double ppq=view.beats() ? view.left+x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+x/view.zoom);
-       add(x,mpe::noteValueAt(n.muted ? allEvents[n.channel] : audibleEvents[n.channel],n,ppq),i==0);
-     }
-   }
+   const auto& data=n.muted ? allEvents[n.channel] : audibleEvents[n.channel];
+   auto xFor=[&](double ppq){return [self xFor:ppq];};
+   auto ppqFor=[&](double x){return view.beats() ? view.left+x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+x/view.zoom);};
+   if(!preview.empty())mpe::drawStroke(n,data,preview,self.bounds.size.width,xFor,ppqFor,vertex);
+   else mpe::drawPitchLine(n,data,active,std::max(0.0,left),std::min(self.bounds.size.width,right),xFor,ppqFor,vertex);
    [[NSColor colorWithCalibratedWhite:0 alpha:n.muted ? 0.3 : 1.0] setStroke];
    path.lineWidth=1.5; [path stroke];
    if(active && (!vibratoTool || segmentVibrato) && (!dragging || handleIndex>=0 || vibratoTool)) {
@@ -455,53 +439,37 @@ static NSView* asView(HWND handle) {
  auto current=[self selectedNote];
  if(current && !vibratoTool) {
    auto nodes=[self handlesFor:*current];
+   int nearby=mpe::nearestHandle(nodes,p.x,p.y,
+     [&](double f){return [self xFor:current->start+f*(current->end-current->start)];},
+     [&](int value){return [self yFor:current->pitch]-(value-8192)/8192.0*48*view.rowHeight;});
    if(event.modifierFlags & NSEventModifierFlagOption) {
-     for(size_t i=0;i<nodes.size();++i) {
-       double x=[self xFor:current->start+nodes[i].fraction*(current->end-current->start)];
-       double y=[self yFor:current->pitch]-(nodes[i].value-8192)/8192.0*48*view.rowHeight;
-       if(std::hypot(p.x-x,p.y-y)>7)continue;
-       // Keep the two note-boundary anchors; interior deletion is one undoable edit.
-       if(i==0 || i+1==nodes.size())return;
-       nodes.erase(nodes.begin()+i);handleNodes=nodes;handleIndex=0;
+     if(nearby>0 && nearby+1<int(nodes.size())) {
+       nodes.erase(nodes.begin()+nearby);handleNodes=nodes;handleIndex=0;
        std::strncpy(dragHash,hash,sizeof(dragHash)-1);
-       [self commitCurve:handleNodes];return;
+       [self commitCurve:handleNodes];
      }
      return;
    }
-   bool nearHandle=false;
-   for(auto node:nodes) {
-     double x=[self xFor:current->start+node.fraction*(current->end-current->start)];
-     double y=[self yFor:current->pitch]-(node.value-8192)/8192.0*48*view.rowHeight;
-     if(std::hypot(p.x-x,p.y-y)<=7)nearHandle=true;
+   if(nearby>=0) {
+     handleNodes=nodes;handleIndex=nearby;press=p;dragging=false;points.clear();
+     std::strncpy(dragHash,hash,sizeof(dragHash)-1);return;
    }
    double clickPPQ=view.beats() ? view.left+p.x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+p.x/view.zoom);
    double curveY=[self yFor:current->pitch]-(mpe::noteValueAt(current->muted ? allEvents[current->channel] : audibleEvents[current->channel],*current,clickPPQ)-8192)/8192.0*48*view.rowHeight;
    bool bendCurve=smooth && std::abs(p.y-curveY)<=7;
-   if(bendCurve && !nearHandle && event.clickCount<2 && p.x>[self xFor:current->start] && p.x<[self xFor:current->end]) {
+   if(bendCurve && event.clickCount<2 && p.x>[self xFor:current->start] && p.x<[self xFor:current->end]) {
      double f=(clickPPQ-current->start)/(current->end-current->start);
      auto at=std::upper_bound(nodes.begin(),nodes.end(),f,[](double value,auto node){return value<node.fraction;});
      segmentIndex=std::clamp(int(at-nodes.begin())-1,0,int(nodes.size())-2);
-     handleNodes=nodes;handleIndex=0;pressTension=nodes[segmentIndex].tension;press=p;dragging=false;points.clear();
+     handleNodes=nodes;handleIndex=0;pressTension=mpe::initialTension(nodes[segmentIndex],nodes[segmentIndex+1]);press=p;dragging=false;points.clear();
      std::strncpy(dragHash,hash,sizeof(dragHash)-1);return;
    }
-   if(event.clickCount>=2 && !nearHandle && nodes.size()<64 && p.x>[self xFor:current->start] && p.x<[self xFor:current->end]) {
-     double ppq=view.beats() ? view.left+p.x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+p.x/view.zoom);
-     double fraction=(ppq-current->start)/(current->end-current->start);
-     auto at=std::lower_bound(nodes.begin(),nodes.end(),fraction,[](auto n,double f){return n.fraction<f;});
-     if((at!=nodes.end() && std::abs(at->fraction-fraction)<0.0001) || (at!=nodes.begin() && std::abs((at-1)->fraction-fraction)<0.0001))return;
-     size_t index=size_t(at-nodes.begin());
+   if(event.clickCount>=2 && p.x>[self xFor:current->start] && p.x<[self xFor:current->end]) {
      int value=mpe::pitchValue(([self yFor:current->pitch]-p.y)/view.rowHeight,snapPitch);
-     nodes.insert(at,{fraction,std::clamp(value,0,16383)});
-     handleNodes=nodes;handleIndex=int(index);press=p;dragging=false;pendingHandleInsert=event.clickCount>=2;points.clear();
+     int index=mpe::insertHandle(nodes,*current,clickPPQ,value);
+     if(index<0)return;
+     handleNodes=nodes;handleIndex=index;press=p;dragging=false;pendingHandleInsert=true;points.clear();
      std::strncpy(dragHash,hash,sizeof(dragHash)-1);[self setNeedsDisplay:YES];return;
-   }
-   for(size_t i=0;i<nodes.size();++i) {
-     double x=[self xFor:current->start+nodes[i].fraction*(current->end-current->start)];
-     double y=[self yFor:current->pitch]-(nodes[i].value-8192)/8192.0*48*view.rowHeight;
-     if(std::hypot(p.x-x,p.y-y)<=7) {
-       handleNodes=nodes;handleIndex=int(i);press=p;dragging=false;points.clear();
-       std::strncpy(dragHash,hash,sizeof(dragHash)-1);return;
-     }
    }
  }
  if(event.modifierFlags & NSEventModifierFlagOption)return;
@@ -556,11 +524,10 @@ static NSView* asView(HWND handle) {
    double ppq=view.beats() ? view.left+p.x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+p.x/view.zoom);
    int value=mpe::pitchValue(([self yFor:n->pitch]-p.y)/view.rowHeight,snapPitch);
    if(segmentIndex>=0) {
-     double delta=handleNodes[segmentIndex+1].value-handleNodes[segmentIndex].value;
-     handleNodes[segmentIndex].tension=std::clamp(pressTension+(press.y-p.y)/80*(delta<0 ? -1 : 1),-1.0,1.0);
+     mpe::reshapeSegment(handleNodes[segmentIndex],handleNodes[segmentIndex+1],pressTension,press.y-p.y);
      [self setNeedsDisplay:YES];return;
    }
-   mpe::moveHandle(handleNodes,size_t(handleIndex),(ppq-n->start)/(n->end-n->start),value);
+   mpe::moveHandle(handleNodes,*n,size_t(handleIndex),ppq,value);
    [self setNeedsDisplay:YES];return;
  }
  // Keep vertical/backward movement and clamp x to the note boundary. Beyond
@@ -594,13 +561,19 @@ static NSView* asView(HWND handle) {
  if(target<0) { message("No unused MPE member channel is available for this overlapping note."); return; }
  auto range=mpe::editRange(n,target,input);
  bool controlled=!vibratoTool && (handleIndex>=0 || (smooth && !points.empty()));
- auto bends=controlled ? mpe::midiHandleCurve(input,smooth,n.start,n.end)
-                       : mpe::splicePitch(n,n.muted ? allEvents[n.channel] : audibleEvents[n.channel],input);
+ bool freehand=!vibratoTool && !controlled && !points.empty();
+ const auto& original=n.muted ? allEvents[n.channel] : audibleEvents[n.channel];
+ auto bends=controlled ? mpe::handleEdit(input,smooth,n,original,segmentIndex,target,range)
+                       : freehand ? mpe::freehandEdit(n,original,input,snapPitch)
+                                  : mpe::splicePitch(n,original,input);
  if(target!=n.channel)for(auto& b:bends)b.retained=false;
  int expectedNotes=int(notes.size());
  std::vector<char> backup;
  if(![self readMidi:backup expectedNotes:expectedNotes]) {message("Could not read a complete, valid MIDI snapshot; no edit made.");return;}
- std::vector<mpe::Bend> committedHandles=controlled ? input : mpe::handles(bends,20,smooth);
+ // Freehand reads its handles from the patched MIDI, just as on reload.
+ std::vector<mpe::Bend> committedHandles;
+ if(controlled)committedHandles=mpe::committedHandles(input,bends);
+ else if(!freehand)committedHandles=mpe::handles(bends,20,smooth);
  mpe::measure("midi.undoBegin",[&]{Undo_BeginBlock2(project);});MIDI_DisableSort(take);
  bool ok=true;std::vector<char> source=backup,output;
  if(target!=n.channel) {

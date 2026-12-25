@@ -15,7 +15,7 @@
 #include <string>
 #include <iostream>
 struct HostNote { bool selected,muted; double start,end; int channel,pitch,velocity; };
-struct HostCC { bool selected,muted; double time; int type,channel,a,b,shape=0; };
+struct HostCC { bool selected,muted; double time; int type,channel,a,b,shape=0; float tension=0; };
 static std::vector<HostNote> notes;
 static std::vector<HostCC> ccs,snapshotCCs;
 static std::vector<HostNote> snapshotNotes;
@@ -83,7 +83,10 @@ static bool getAll(MediaItem_Take*,char* out,int* size) {
    records.push_back({int64_t(n.start),flags,{char(0x90|n.channel),char(n.pitch),char(n.velocity)}});
    records.push_back({int64_t(n.end),flags,{char(0x80|n.channel),char(n.pitch),char(0)}});
  }
- for(auto c:ccs)records.push_back({int64_t(c.time),static_cast<unsigned char>((c.selected ? 1 : 0)|(c.muted ? 2 : 0)|(c.shape<<4)),{char(c.type|c.channel),char(c.a),char(c.b)}});
+ for(auto c:ccs) {
+   records.push_back({int64_t(c.time),static_cast<unsigned char>((c.selected ? 1 : 0)|(c.muted ? 2 : 0)|(c.shape<<4)),{char(c.type|c.channel),char(c.a),char(c.b)}});
+   if(c.shape==5)records.push_back({int64_t(c.time),0,std::string("\xff\x0f" "CCBZ \0",8)+std::string((char*)&c.tension,4)});
+ }
  records.insert(records.end(),textEvents.begin(),textEvents.end());
  std::stable_sort(records.begin(),records.end(),[](auto a,auto b){return a.time<b.time;});
  std::vector<char> raw;int64_t previous=0;
@@ -105,6 +108,10 @@ static bool setAll(MediaItem_Take*,const char* data,int bytes) {++bulkCalls;asse
    if(length<0 || size_t(length)>size_t(bytes)-pos)return false;
    time+=delta;const auto* msg=(const unsigned char*)data+pos;pos+=length;
    if(length<3)continue;
+   if(length==12 && !memcmp(msg,"\xff\x0f" "CCBZ \0",8)) {
+     assert(!nextCCs.empty() && nextCCs.back().shape==5 && nextCCs.back().time==time);
+     memcpy(&nextCCs.back().tension,msg+8,4);continue;
+   }
    if(msg[0]==0xff){nextText.push_back({time,flags,std::string((const char*)msg,size_t(length))});continue;}
    int channel=msg[0]&15,type=msg[0]&0xf0;
    if(type==0x90 && msg[2])nextNotes.push_back({bool(flags&1),bool(flags&2),double(time),-1,channel,msg[1],msg[2]});
@@ -114,7 +121,7 @@ static bool setAll(MediaItem_Take*,const char* data,int bytes) {++bulkCalls;asse
  }
  textEvents=std::move(nextText);notes=std::move(nextNotes);ccs=std::move(nextCCs);++revision;return true;
 }
-static bool shape(MediaItem_Take*,int i,int* s,double* t) { *s=ccs.at(i).shape;*t=0;return true; }
+static bool shape(MediaItem_Take*,int i,int* s,double* t) { *s=ccs.at(i).shape;*t=ccs.at(i).tension;return true; }
 static int undo(ReaProject*) { return 0; }
 static void toolbar(int,int) {}
 static HWND child(HWND,int id) { return id==1001 ? (HWND)editor : nullptr; }
@@ -319,16 +326,26 @@ int main(int argc,char** argv) { @autoreleasepool {
  auto bentNodes=[view handlesFor:editable];
  assert(undoBegin==beforeGrab+1 && bentNodes.size()==2);
  assert(bentNodes.front().value==8192 && bentNodes.back().value==8704);
- assert(bentNodes.front().tension>0 && bentNodes.front().tension<1);
+ assert(bentNodes.front().shape==5 && bentNodes.front().tension<0 && bentNodes.front().tension>-1);
+ auto countBends=[](){return std::count_if(ccs.begin(),ccs.end(),[](auto c){return c.type==0xe0 && c.channel==1;});};
+ assert(countBends()==2);
  // A model reload restores the exact anchors and tension from saved metadata.
  selectNote(view,0);auto restoredShape=[view handlesFor:editable];
  assert(restoredShape.size()==2 && restoredShape.front().tension==bentNodes.front().tension);
- // Drag down past the original shape to reach the opposite bend direction.
- grabValue=8192;for(auto c:ccs)if(c.channel==1 && c.type==0xe0 && c.time<=grabTime)grabValue=c.a+(c.b<<7);
+ // Simulate a native Alt-drag changing only tension. Stale metadata must
+ // yield to the two real MIDI points. Resume dragging from the native value.
+ for(auto& c:ccs)if(c.channel==1 && c.type==0xe0 && c.time==100) {
+   assert(c.shape==5 && c.tension==bentNodes.front().tension);
+   c.tension=-0.5f;
+ }
+ selectNote(view,0);auto nativeNodes=[view handlesFor:editable];
+ assert(nativeNodes.size()==2 && nativeNodes.front().tension==-0.5);
+ grabValue=8192+512*mpe::shaped((grabTime-100)/199,5,-0.5);
  grab.y=[view yFor:60]-(grabValue-8192)/8192.0*48*12;
  NSPoint down=NSMakePoint(grab.x,grab.y+60);
  sendMouse(NSEventTypeLeftMouseDown,grab);sendMouse(NSEventTypeLeftMouseDragged,down);sendMouse(NSEventTypeLeftMouseUp,down);
- auto downNodes=[view handlesFor:editable];assert(downNodes.size()==2 && downNodes.front().tension<0);
+ auto downNodes=[view handlesFor:editable];assert(downNodes.size()==2 && downNodes.front().tension==0.25);
+ assert(countBends()==2);
  assert(downNodes.front().value==8192 && downNodes.back().value==8704);
 
  // The replacement toolbar tool applies a deterministic natural vibrato to
@@ -371,8 +388,47 @@ int main(int argc,char** argv) { @autoreleasepool {
  assert(easePoints==2);
  selectNote(view,0);
  assert([view handlesFor:editable].size()==2);
+ // Drag onto and beyond the next handle. Releasing must retain both
+ // anchors and must not merge their pitches in the raw MIDI write.
+ for(auto p:{NSMakePoint(160,[view yFor:61]),NSMakePoint(240,[view yFor:59])}) {
+   sendMouse(NSEventTypeLeftMouseDown,p,2);
+   sendMouse(NSEventTypeLeftMouseUp,p,2);
+ }
+ sendMouse(NSEventTypeLeftMouseDown,NSMakePoint(160,[view yFor:61]));
+ sendMouse(NSEventTypeLeftMouseDragged,NSMakePoint(240,[view yFor:62]));
+ auto during=mpe::ticks([view handlesFor:editable],100,300);
+ assert(during.size()==4 && during[1].fraction==239 && during[2].fraction==240);
+ sendMouse(NSEventTypeLeftMouseDragged,NSMakePoint(270,[view yFor:63]));
+ sendMouse(NSEventTypeLeftMouseUp,NSMakePoint(270,[view yFor:63]));
+ selectNote(view,0);
+ auto released=mpe::ticks([view handlesFor:editable],100,300);
+ assert(countBends()==4 && released.size()==4);
+ assert(released[1].fraction==239 && released[1].value==8704);
+ assert(released[2].fraction==240 && released[2].value==mpe::pitchValue(-1));
  assert([view handlePitchKey:'0' modifiers:0]);
  assert([view handlePitchKey:'F' modifiers:0]);
+ // A sampled Freehand ramp with a single turn uses the same three points
+ // in raw MIDI and in the overlay, both immediately and after a reload.
+ sendMouse(NSEventTypeLeftMouseDown,NSMakePoint(120,[view yFor:60]));
+ for(int i=0;i<=200;++i) {
+   double offset=std::min(i,200-i)*0.24;
+   sendMouse(NSEventTypeLeftMouseDragged,NSMakePoint(100+i,[view yFor:60]+offset));
+ }
+ sendMouse(NSEventTypeLeftMouseUp,NSMakePoint(300,[view yFor:60]));
+ auto checkFreehand=[&] {
+   auto points=mpe::ticks([view handlesFor:editable],100,300);
+   assert(countBends()==3 && points.size()==3 && points[1].fraction==200 && points[1].value==7851);
+   size_t i=0;
+   for(auto cc:ccs)if(cc.channel==1 && cc.type==0xe0) {
+     assert(cc.time==points[i].fraction && cc.a+(cc.b<<7)==points[i].value);
+     assert(cc.shape==points[i].shape && cc.shape==(i==2 ? 0 : 1));
+     ++i;
+   }
+ };
+ checkFreehand();
+ selectNote(view,0);
+ checkFreehand();
+ assert([view handlePitchKey:'0' modifiers:0]);
  // Snap affects the pitch of inserted handles and Freehand samples only.
  auto bendAt=[](int tick) {
    for(auto cc:ccs)if(cc.channel==1 && cc.type==0xe0 && cc.time==tick)return cc.a+(cc.b<<7);

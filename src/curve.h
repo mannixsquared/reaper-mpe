@@ -50,16 +50,19 @@ inline std::vector<Bend> gesture(const std::vector<Point>& points, double left, 
   if(endpoints.back().fraction<1) endpoints.push_back({1,endpoints.back().value});
   return endpoints;
 }
+inline double bendTick(double ppq,double start,double end) {
+ return std::clamp(std::round(ppq),start,std::max(start,std::ceil(end)-1));
+}
 // Native MIDI timestamps are integral ticks. Coalesce samples landing on the
 // same tick and keep the last event strictly before note-off, so redraws replace
 // the complete old curve and never leave a bend at a neighbouring note boundary.
 inline std::vector<Bend> ticks(const std::vector<Bend>& bends,double start,double end) {
  std::vector<Bend> out;
  if(end<=start) return out;
- double last=std::max(start,std::ceil(end)-1),bestDistance=0;
+ double bestDistance=0;
  for(auto b:bends) {
    double raw=start+b.fraction*(end-start);
-   double time=std::clamp(std::round(raw),start,last);
+   double time=bendTick(raw,start,end);
    double distance=std::abs(raw-time);
    if(!out.empty() && out.back().fraction==time) {
      // Keep an exact control-point sample when oversampling shares its tick.
@@ -86,6 +89,26 @@ inline int allocate(const Note& note,const std::vector<Note>& notes,const bool u
   for(int c=1;c<16;++c) if(!used[c]) return c;
   return -1;
 }
+// REAPER shape 5 moves the time controls as well as the pitch controls.
+// Negative tension reaches the target early. Invert the time component
+// with the same 256 parameter intervals used by the native MIDI renderer.
+inline double bezierPitch(double t,double tension,double in=0.125,double out=0.875) {
+ if(t<=0 || t>=1)return std::clamp(t,0.0,1.0);
+ double q=std::clamp(tension,-1.0,1.0),scale=1-std::abs(q);
+ double x1=0.25*scale+std::max(q,0.0),x2=x1+0.5*scale;
+ double y1=in*scale+std::max(-q,0.0),y2=out*scale+std::max(-q,0.0);
+ auto cubic=[](double u,double p,double r) {
+   double v=1-u;
+   return u*(3*v*(p*v+r*u)+u*u);
+ };
+ double lo=0,hi=1,xlo=0,xhi=1;
+ for(int i=0;i<8;++i) {
+   double u=(lo+hi)*0.5,x=cubic(u,x1,x2);
+   if(x<t){lo=u;xlo=x;}else{hi=u;xhi=x;}
+ }
+ double y=cubic(lo,y1,y2);
+ return y+(cubic(hi,y1,y2)-y)*((t-xlo)/(xhi-xlo));
+}
 inline double shaped(double t,int shape,double tension=0) {
   t=std::clamp(t,0.0,1.0);
   switch(shape) {
@@ -93,22 +116,35 @@ inline double shaped(double t,int shape,double tension=0) {
     case 2: return t*t*(3-2*t);
     case 3: return 1-std::pow(1-t,3);
     case 4: return t*t*t;
-    case 5: return std::clamp(t+tension*t*(1-t),0.0,1.0); // approximate external Bezier tension
+    case 5: return bezierPitch(t,tension);
     default: return t;
   }
 }
+inline double segmentPitch(const PitchEvent* before,const PitchEvent& a,const PitchEvent& b,
+                           const PitchEvent* after,double time) {
+ double duration=b.time-a.time,delta=b.value-a.value;
+ if(duration<=0 || delta==0)return a.value;
+ double f=(time-a.time)/duration;
+ if(a.shape!=5)return a.value+delta*shaped(f,a.shape);
+ // A neighbour contributes its slope relative to this segment. REAPER
+ // clamps each handle to the pitch range of the segment before tension.
+ auto offset=[&](const PitchEvent* other,const PitchEvent& end) {
+   double ratio=other && other->time!=end.time ?
+     (other->value-end.value)*duration/((other->time-end.time)*delta) : 0;
+   return std::clamp((1+ratio)/8,0.0,1.0);
+ };
+ return a.value+delta*bezierPitch(f,a.tension,offset(before,a),1-offset(after,b));
+}
 inline double valueAt(const std::vector<PitchEvent>& events,int channel,double time,bool includeMuted=false) {
-  const PitchEvent* previous=nullptr;
-  for(const auto& e:events) {
-    if(e.channel!=channel || (e.muted && !includeMuted)) continue;
-    if(e.time>time) {
-      if(!previous) return 8192;
-      double f=(time-previous->time)/(e.time-previous->time);
-      return previous->value+(e.value-previous->value)*shaped(f,previous->shape,previous->tension);
-    }
-    previous=&e;
-  }
-  return previous ? previous->value : 8192;
+ const PitchEvent *before=nullptr,*a=nullptr,*b=nullptr;
+ for(const auto& e:events) {
+   if(e.channel!=channel || (e.muted && !includeMuted))continue;
+   if(e.time<=time){before=a;a=&e;}
+   else if(!a)return 8192;
+   else if(!b)b=&e;
+   else return segmentPitch(before,*a,*b,&e,time);
+ }
+ return b ? segmentPitch(before,*a,*b,nullptr,time) : a ? a->value : 8192;
 }
 // The renderer pre-filters each channel once when MIDI changes. Each pixel
 // lookup is logarithmic instead of scanning the complete take's event stream.
@@ -117,14 +153,39 @@ inline double channelValueAt(const std::vector<PitchEvent>& events,double time) 
  if(next==events.begin()) return 8192;
  const auto& previous=*(next-1);
  if(next==events.end()) return previous.value;
- double f=(time-previous.time)/(next->time-previous.time);
- return previous.value+(next->value-previous.value)*shaped(f,previous.shape,previous.tension);
+ return segmentPitch(next-events.begin()>1 ? &*(next-2) : nullptr,previous,*next,
+                     next+1!=events.end() ? &*(next+1) : nullptr,time);
 }
 
 // A note's visible endpoint is its last playable tick, before note-off resets
 // or an adjacent note's initial expression take effect.
 inline double noteValueAt(const std::vector<PitchEvent>& events,const Note& note,double time) {
  return channelValueAt(events,std::clamp(time,note.start,std::max(note.start,note.end-1)));
+}
+
+// Pixel sampling can miss both ends of a one-tick jump. Include the
+// selected curve's sparse MIDI points in order, even within a single pixel.
+template<class X,class PPQ,class Vertex>
+void drawPitchLine(const Note& note,const std::vector<PitchEvent>& data,bool selected,
+                   double left,double right,X x,PPQ ppq,Vertex vertex) {
+ auto next=data.end(),stop=data.end();
+ if(selected && !data.empty()) {
+   auto at=[&](double t){return std::lower_bound(data.begin(),data.end(),t,
+     [](const PitchEvent& e,double pos){return e.time<pos;});};
+   next=at(note.start);stop=at(note.end);
+   if(stop-next>64)next=stop;
+ }
+ int samples=std::clamp(int(right-left),2,1600);
+ double previous=0;
+ for(int i=0;i<=samples;++i) {
+   double pos=left+(right-left)*i/samples,time=ppq(pos);
+   while(next!=stop && next->time<=time) {
+     if(i && next->time>previous && next->time<time)vertex(x(next->time),next->value);
+     ++next;
+   }
+   vertex(pos,noteValueAt(data,note,time));
+   previous=time;
+ }
 }
 
 struct PitchRange {
@@ -213,7 +274,7 @@ inline std::vector<Bend> splicePitch(const Note& note,const std::vector<PitchEve
      append({time,int(std::lround(noteValueAt(data,note,time))),0,time==last ? 0 : shape});
    };
    auto easing=[&] {
-     return it!=data.begin() && it!=data.end() && (it-1)->shape>=2 && (it-1)->shape<=4;
+     return it!=data.begin() && it!=data.end() && (it-1)->shape>=2 && (it-1)->shape<=5;
    };
    auto bridge=[&](double from,double to) {
      linearizeCubic(from,to,[&](double t){return noteValueAt(data,note,t);},
