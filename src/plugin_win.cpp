@@ -301,7 +301,7 @@ struct Editor {
   Gdiplus::SolidBrush background(color(theme.background)),normal(color(theme.text));
   graphics.FillRectangle(&background,bar.x,bar.y,bar.width,bar.height);
   Gdiplus::Font font(L"Segoe UI",12.f,Gdiplus::FontStyleRegular,Gdiplus::UnitPixel);
-  Gdiplus::Font small(L"Segoe UI",10.f,Gdiplus::FontStyleRegular,Gdiplus::UnitPixel);
+  Gdiplus::Font compactFont(L"Segoe UI",10.f,Gdiplus::FontStyleRegular,Gdiplus::UnitPixel);
   Gdiplus::StringFormat format(Gdiplus::StringFormat::GenericTypographic());
   format.SetAlignment(Gdiplus::StringAlignmentCenter);
   format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -313,7 +313,7 @@ struct Editor {
    bool on=bar.active(button.key,smooth,vibrato,segmentVibrato,snapPitch);
    std::wstring label=i ? std::wstring(button.label,button.label+std::strlen(button.label)) : (folded ? L"\u25B6" : L"\u25C0");
    Gdiplus::RectF box(float(left),float(bar.y),float(button.width),float(bar.height));
-   graphics.DrawString(label.c_str(),-1,button.width<26 ? &small : &font,box,&format,on ? &accent : &normal);
+   graphics.DrawString(label.c_str(),-1,button.width<26 ? &compactFont : &font,box,&format,on ? &accent : &normal);
    if(on)graphics.FillRectangle(&accent,left+5,bar.y+bar.height-2,button.width-10,2);
    left+=button.width;
   }
