@@ -23,6 +23,12 @@ static int revision=1,undoBegin=0,undoEnd=0,restoreCount=0,messages=0;
 static bool failInsert=false,sortDisabled=false,fullBufferOnce=false;
 static int silentFullBufferReads=0;
 static int disableCalls=0,sortCalls=0,chunkCalls=0,hashCalls=0,enumCalls=0,bulkCalls=0,singleEventCalls=0;
+@interface TestPianoRoll : NSView
+@end
+static int nativeMoves=0;
+@implementation TestPianoRoll
+- (void)mouseMoved:(NSEvent*)event { ++nativeMoves; }
+@end
 static NSView* editor;
 static MediaItem_Take* take=(MediaItem_Take*)2;
 static ReaProject* project=(ReaProject*)3;
@@ -30,17 +36,58 @@ static bool (*hook)(KbdSectionInfo*,int,int,int,int,HWND);
 static int (*toggle)(int);
 static int registeredCommand=50000;
 static constexpr int previewMain=50002,previewMidi=50003;
-static std::string previewSetting;
+static std::string previewSetting,mouseSetting;
+static bool snapGrid=false;
+static int setting(HWND,const char* key){assert(!strcmp(key,"snap_enabled"));return snapGrid;}
+static double grid(MediaItem_Take*,double* swing,double*){*swing=0;return 0.25;}
+static double measureStart(MediaItem_Take*,double){return 0;}
+static double measureEnd(MediaItem_Take*,double){return 1600;}
+static double qnToTick(MediaItem_Take*,double qn){return qn*400;}
+static double tickToQN(MediaItem_Take*,double t){return t/400;}
+static int accentRGB=0x123456,lastConverted=-1;
+static float pointScale=1,nonSelectedScale=1;
+static bool hasScales=true;
+static void* configVar(const char* name,int* size) {
+ if(!hasScales)return nullptr;
+ *size=sizeof(float);
+ if(!strcmp(name,"env_pt_scale"))return &pointScale;
+ assert(!strcmp(name,"env_pt_scale2"));return &nonSelectedScale;
+}
+static int themeColor(const char* name,int flags){
+ assert(!flags);
+ return !strcmp(name,"col_toolbar_text_on") ? accentRGB : -1;
+}
+static void rgb(int native,int* r,int* g,int* b){lastConverted=native;*r=(native>>16)&255;*g=(native>>8)&255;*b=native&255;}
+static int remap=-1;
+static std::string cursorRequested;
+static HCURSOR themeCursor(void* module,const char* resource,const char* name) {
+ assert(!module && !resource && name);
+ cursorRequested=name;
+ // The windowless test only compares identity and never sets a system cursor.
+ return (HCURSOR)editor;
+}
+static void mouseAssignment(const char* context,int flags,char* out,int length) {
+ std::string c=context;
+ int id=1;
+ if(c=="MM_CTX_MIDI_CCSEG")id=remap>=0 ? remap : (flags==4 ? 7 : flags==1 ? 2 : 1);
+ if(c=="MM_CTX_ENVSEG")id=flags==4 ? 6 : 1;
+ if(c=="MM_CTX_MIDI_CCSEG_DBLCLK")id=flags==4 ? 1 : 0;
+ if(c=="MM_CTX_MIDI_CCEVT")id=flags==4 ? 3 : flags==1 ? 2 : 1;
+ if(c=="MM_CTX_MIDI_CCLANE")id=flags==4 ? 3 : 2;
+ snprintf(out,length,id ? "%d m" : "%d",id);
+}
 static const char* getExtState(const char* section,const char* key) {
+ if(!strcmp(key,"EnvelopeMouse"))return mouseSetting.c_str();
  assert(!strcmp(section,"REAPER_MPE_Editor") && !strcmp(key,"ShowPitchPreview"));
  return previewSetting.c_str();
 }
 static void setExtState(const char* section,const char* key,const char* value,bool persist) {
- assert(persist);getExtState(section,key);previewSetting=value;
+ assert(persist);getExtState(section,key);if(!strcmp(key,"EnvelopeMouse"))mouseSetting=value;else previewSetting=value;
 }
 static void (*extensionTimer)();
 static accelerator_register_t* accelerator;
 static double viewLeft=0,viewZoom=1,viewRowHeight=12;
+static int laneHeight=0;
 static HWND getEditor() { return (HWND)editor; }
 static MediaItem_Take* getTake(HWND) { return take; }
 static int enumSel(MediaItem_Take*,int previous) { for(int i=previous+1;i<int(notes.size());++i) if(notes[i].selected) return i; return -1; }
@@ -65,6 +112,7 @@ static double takeInfo(MediaItem_Take*,const char*) { return 0; }
 static bool chunk(MediaItem*,char* out,int n,bool) {++chunkCalls;snapshotCCs=ccs;snapshotNotes=notes;
  const char* text="<ITEM\nCFGEDITVIEW 0 1 60 12\nCFGEDIT 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0\n>\n";
  std::string state=text;
+ if(laneHeight)state.insert(6,"VELLANE 128 "+std::to_string(laneHeight)+" 0\n");
  state.replace(state.find("CFGEDITVIEW 0 1"),15,"CFGEDITVIEW "+std::to_string(viewLeft)+" "+std::to_string(viewZoom));
  state.replace(state.find("60 12"),5,"60 "+std::to_string(viewRowHeight));
  snprintf(out,n,"%s",state.c_str()); return true;
@@ -123,7 +171,14 @@ static bool setAll(MediaItem_Take*,const char* data,int bytes) {++bulkCalls;asse
 }
 static bool shape(MediaItem_Take*,int i,int* s,double* t) { *s=ccs.at(i).shape;*t=ccs.at(i).tension;return true; }
 static int undo(ReaProject*) { return 0; }
-static void toolbar(int,int) {}
+enum {freeAction=50004,smoothAction,noteAction,segmentAction,snapAction,flatAction};
+static int refreshCount=0;
+static std::string tip;
+static void position(int* x,int* y){*x=45;*y=100;}
+static void tooltip(const char* text,int,int,bool){tip=text;}
+static void toolbar(int section,int id) {
+ if(id>=freeAction && id<flatAction){assert(section==32060);++refreshCount;}
+}
 static HWND child(HWND,int id) { return id==1001 ? (HWND)editor : nullptr; }
 static int registration(const char* name,void* value) {
  if(!strcmp(name,"timer"))extensionTimer=(void(*)())value;
@@ -134,7 +189,15 @@ static int registration(const char* name,void* value) {
    auto action=static_cast<custom_action_register_t*>(value);
    if(!strcmp(action->idStr,"MPE_TOGGLE_PITCH_PREVIEW")){assert(action->uniqueSectionId==0);return previewMain;}
    if(!strcmp(action->idStr,"MPE_TOGGLE_PITCH_PREVIEW_MIDI")){assert(action->uniqueSectionId==32060);return previewMidi;}
-   return registeredCommand+1;
+   assert(action->uniqueSectionId==32060);
+   if(!strcmp(action->idStr,"MPE_DRAW_PITCH_TOGGLE_MIDI"))return registeredCommand+1;
+   if(!strcmp(action->idStr,"MPE_PITCH_FREEHAND"))return freeAction;
+   if(!strcmp(action->idStr,"MPE_PITCH_SMOOTH"))return smoothAction;
+   if(!strcmp(action->idStr,"MPE_PITCH_VIBRATO"))return noteAction;
+   if(!strcmp(action->idStr,"MPE_PITCH_SEGMENT"))return segmentAction;
+   if(!strcmp(action->idStr,"MPE_PITCH_SNAP"))return snapAction;
+   if(!strcmp(action->idStr,"MPE_PITCH_FLAT"))return flatAction;
+   assert(false);
  }
  if(!strcmp(name,"hookcommand2"))hook=(decltype(hook))value;
  if(!strcmp(name,"toggleaction"))toggle=(decltype(toggle))value;
@@ -142,6 +205,12 @@ static int registration(const char* name,void* value) {
 }
 static void* function(const char* name) {
 #define API(n,f) if(!strcmp(name,n))return (void*)f
+ API("GetMousePosition",position);API("TrackCtl_SetToolTip",tooltip);
+ API("GetThemeColor",themeColor);API("ColorFromNative",rgb);
+ API("get_config_var",configVar);
+ API("LoadThemeCursor",themeCursor);API("GetMouseModifier",mouseAssignment);API("MIDIEditor_GetSetting_int",setting);API("MIDI_GetGrid",grid);
+ API("MIDI_GetPPQPos_StartOfMeasure",measureStart);API("MIDI_GetPPQPos_EndOfMeasure",measureEnd);
+ API("MIDI_GetProjQNFromPPQPos",tickToQN);API("MIDI_GetPPQPosFromProjQN",qnToTick);
  API("GetExtState",getExtState);API("SetExtState",setExtState);
  API("MIDIEditor_GetActive",getEditor); API("MIDIEditor_GetTake",getTake); API("MIDI_EnumSelNotes",enumSel);
  API("MIDI_GetNote",getNote);API("MIDI_CountEvts",count);API("MIDI_GetCC",getCC);API("MIDI_GetHash",getHash);
@@ -154,10 +223,13 @@ static void* function(const char* name) {
 #undef API
 }
 @interface NSView (MPEHostTesting)
+- (NSCursor*)pitchCursorAt:(NSPoint)p mask:(int)mask;
 - (void)commitCurve:(const std::vector<mpe::Bend>&)curve;
 - (bool)refresh;
 - (bool)refreshLayout;
 - (void)drawPitchPreview;
+- (NSRect)noteArea;
+- (NSRect)barRect;
 - (double)xFor:(double)ppq;
 - (double)yFor:(int)pitch;
 - (std::vector<mpe::Bend>)handlesFor:(const mpe::Note&)note;
@@ -174,17 +246,58 @@ int main(int argc,char** argv) { @autoreleasepool {
  assert(argc==2);
  void* library=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL); if(!library) { std::cerr<<dlerror()<<"\n"; return 1; }
  auto entry=(int(*)(void*,reaper_plugin_info_t*))dlsym(library,"ReaperPluginEntry");assert(entry);
- editor=[[NSView alloc] initWithFrame:NSMakeRect(0,0,900,500)];
+ editor=[[TestPianoRoll alloc] initWithFrame:NSMakeRect(0,0,900,500)];
  notes={{true,false,100,300,0,60,100},{false,false,150,350,0,64,100}};
  // An unrelated controller must survive drawing and rollback unchanged.
  ccs={{false,false,175,0xB0,0,74,75}};
  reaper_plugin_info_t rec{};rec.caller_version=REAPER_PLUGIN_VERSION;rec.Register=registration;rec.GetFunc=function;
  assert(entry(nullptr,&rec)==1 && hook && toggle);
  assert(toggle(registeredCommand)==0);
+ auto invoke=[](int id){assert(hook(nullptr,id,0,0,0,nullptr));};
+ assert(toggle(freeAction)==0 && toggle(smoothAction)==0 && toggle(flatAction)==-1);
+ invoke(flatAction);assert(!bulkCalls && !undoBegin && !toggle(registeredCommand));
  assert(toggle(previewMain)==1 && toggle(previewMidi)==1 && toggle(9999)==-1);
  assert(hook(nullptr,registeredCommand,0,0,0,nullptr));
  assert(editor.subviews.count==1 && toggle(registeredCommand)==1);
  NSView* view=editor.subviews[0];
+ assert(toggle(smoothAction)==1 && toggle(freeAction)==0);
+ invoke(freeAction);assert(toggle(freeAction)==1 && !toggle(smoothAction));
+ invoke(snapAction);assert(toggle(snapAction)==1 && toggle(freeAction)==1);
+ invoke(noteAction);assert(toggle(noteAction)==1 && !toggle(freeAction) && !toggle(segmentAction));
+ invoke(segmentAction);assert(toggle(segmentAction)==1 && !toggle(noteAction) && toggle(snapAction));
+ invoke(snapAction);invoke(smoothAction);
+ assert(!toggle(snapAction) && toggle(smoothAction)==1 && !toggle(segmentAction) && !bulkCalls && !undoBegin);
+ auto hitAt=[&](NSPoint p){return [view hitTest:[view convertPoint:p toView:editor]];};
+ auto outsideGrid=[&](NSPoint p) {
+   assert(!hitAt(p) && ![view pitchCursorAt:p mask:0]);
+ };
+ assert(NSEqualRects([view barRect],NSMakeRect(6,2,584,27)));
+ assert(hitAt(NSMakePoint(230,12))==view && hitAt(NSMakePoint(589,28))==view);
+ outsideGrid(NSMakePoint(5,12));outsideGrid(NSMakePoint(590,12));outsideGrid(NSMakePoint(60,1));
+ outsideGrid(NSMakePoint(230,29));outsideGrid(NSMakePoint(300,61));outsideGrid(NSMakePoint(-20,140));
+ outsideGrid(NSMakePoint(895,140));outsideGrid(NSMakePoint(40,490));
+ assert(hitAt(NSMakePoint(40,62))==view && hitAt(NSMakePoint(300,450))==view);
+ laneHeight=100;
+ assert([view refreshLayout]);
+ outsideGrid(NSMakePoint(300,390));assert(hitAt(NSMakePoint(300,383))==view);
+ auto area=[view noteArea];
+ auto tracks=[&](NSRect expected) {
+   for(NSTrackingArea* t in view.trackingAreas) {
+     assert(!(t.options&NSTrackingInVisibleRect));
+     if(NSEqualRects(t.rect,expected))return true;
+   }
+   return false;
+ };
+ assert(view.trackingAreas.count==2 && tracks(area) && tracks([view barRect]));
+ laneHeight=0;assert([view refreshLayout]);
+ assert(tracks([view noteArea]) && tracks([view barRect]));
+ for(int width:{480,280,900}) {
+   [view setFrameSize:NSMakeSize(width,500)];
+   assert([view refreshLayout] && tracks([view barRect]));
+   NSRect bar=[view barRect];
+   assert(NSMaxX(bar)<=width-16 && hitAt(NSMakePoint(NSMaxX(bar)-1,12))==view);
+   outsideGrid(NSMakePoint(NSMaxX(bar),12));
+ }
  assert(accelerator && accelerator->translateAccel && accelerator->isLocal);
  MSG key{}; key.hwnd=(HWND)editor; key.message=WM_KEYDOWN; key.wParam='S';
  assert(accelerator->translateAccel(&key,accelerator)==1);
@@ -193,7 +306,9 @@ int main(int argc,char** argv) { @autoreleasepool {
  // Repeat and release never reach REAPER's native Slice shortcut.
  key.lParam=LPARAM(1)<<30;assert(accelerator->translateAccel(&key,accelerator)==1);key.lParam=0;
  key.message=WM_KEYUP; assert(accelerator->translateAccel(&key,accelerator)==1);
+ refreshCount=0;
  key.message=WM_KEYDOWN; key.wParam='F';assert(accelerator->translateAccel(&key,accelerator)==1);
+ assert(refreshCount && toggle(freeAction)==1 && !toggle(smoothAction));
  assert(!*(bool*)((char*)view+ivar_getOffset(smooth)));
  // Missing key-up must not stop a later fresh press from switching tools.
  key.wParam='S';assert(accelerator->translateAccel(&key,accelerator)==1);
@@ -320,7 +435,7 @@ int main(int argc,char** argv) { @autoreleasepool {
  sendMouse(NSEventTypeLeftMouseUp,grab);
  assert(undoBegin==beforeGrab && bulkCalls==bulkBeforeGrab && [view handlesFor:editable].size()==2);
  NSPoint bent=NSMakePoint(grab.x,grab.y-12);
- sendMouse(NSEventTypeLeftMouseDown,grab);
+ sendMouse(NSEventTypeLeftMouseDown,grab,1,NSEventModifierFlagOption);
  sendMouse(NSEventTypeLeftMouseDragged,bent);
  sendMouse(NSEventTypeLeftMouseUp,bent);
  auto bentNodes=[view handlesFor:editable];
@@ -343,18 +458,160 @@ int main(int argc,char** argv) { @autoreleasepool {
  grabValue=8192+512*mpe::shaped((grabTime-100)/199,5,-0.5);
  grab.y=[view yFor:60]-(grabValue-8192)/8192.0*48*12;
  NSPoint down=NSMakePoint(grab.x,grab.y+60);
- sendMouse(NSEventTypeLeftMouseDown,grab);sendMouse(NSEventTypeLeftMouseDragged,down);sendMouse(NSEventTypeLeftMouseUp,down);
+ sendMouse(NSEventTypeLeftMouseDown,grab,1,NSEventModifierFlagOption);sendMouse(NSEventTypeLeftMouseDragged,down);sendMouse(NSEventTypeLeftMouseUp,down);
  auto downNodes=[view handlesFor:editable];assert(downNodes.size()==2 && downNodes.front().tension==0.25);
  assert(countBends()==2);
  assert(downNodes.front().value==8192 && downNodes.back().value==8704);
 
+ // Exercise the host modifier lookup on every press, including remaps.
+ auto sendDrag=[&](NSPoint from,NSPoint to,NSEventModifierFlags mask=0,int clicks=1) {
+   sendMouse(NSEventTypeLeftMouseDown,from,clicks,mask);
+   if(!NSEqualPoints(from,to))sendMouse(NSEventTypeLeftMouseDragged,to,clicks,mask);
+   sendMouse(NSEventTypeLeftMouseUp,to,clicks,mask);
+ };
+ double base=[view yFor:60];
+ NSPoint lift=NSMakePoint(200,base-36*mpe::shaped(100.0/199,5,0.25));
+ auto cursorAt=[&](NSPoint p,int mask,const char* name) {
+   cursorRequested.clear();
+   assert([view pitchCursorAt:p mask:mask]==(NSCursor*)editor && cursorRequested==name);
+ };
+ auto selection=[&]{return *(int*)((char*)view+ivar_getOffset(class_getInstanceVariable(view.class,"selectedPoint")));};
+ int beforeSelect=bulkCalls,beforeSelectUndo=undoBegin;
+ // AppKit still sends mouseMoved to the first responder after leaving the grid.
+ auto hover=[&](int x,int y) {
+   NSPoint location=[view convertPoint:NSMakePoint(x,y) toView:nil];
+   [view mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:location modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:0 clickCount:0 pressure:0]];
+ };
+ hover(200,465);assert(cursorRequested=="env_pencil" && !nativeMoves);
+ hover(200,45);hover(610,12);hover(200,45);assert(nativeMoves==3);
+ auto clickBar=[&](int x) {sendDrag(NSMakePoint(x,12),NSMakePoint(x,12));};
+ clickBar(15);
+ hover(200,12);assert(nativeMoves==4);
+ assert([view barRect].size.width==24 && tracks([view barRect]));
+ assert(hitAt(NSMakePoint(29,12))==view);
+ outsideGrid(NSMakePoint(30,12));outsideGrid(NSMakePoint(230,12));
+ clickBar(15);assert(tracks([view barRect]) && hitAt(NSMakePoint(230,12))==view);
+ clickBar(60);assert(toggle(freeAction));
+ sendDrag(NSMakePoint(150,12),NSMakePoint(150,42));assert(toggle(freeAction));
+ clickBar(150);assert(toggle(smoothAction));
+ clickBar(310);assert(toggle(noteAction));
+ clickBar(400);assert(toggle(segmentAction));
+ clickBar(480);assert(toggle(snapAction));
+ clickBar(480);clickBar(150);assert(toggle(smoothAction) && !toggle(snapAction));
+ cursorAt(NSMakePoint(15,465),0,"env_pencil");
+ cursorAt(NSMakePoint(200,465),0,"env_pencil");
+ assert(bulkCalls==beforeSelect && undoBegin==beforeSelectUndo);
+ sendDrag(NSMakePoint(450,200),NSMakePoint(450,200));
+ assert(selection()==-1);
+ cursorAt(NSMakePoint(100,base),0,"env_pt_move");assert(selection()==-1);
+ auto checkHandle=[&](bool selected,int diameter) {
+   NSBitmapImageRep* pixels=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr
+     pixelsWide:900 pixelsHigh:500 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+     colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+   [NSGraphicsContext saveGraphicsState];
+   [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:pixels]];
+   [view drawRect:[view noteArea]];
+   [NSGraphicsContext restoreGraphicsState];
+   NSUInteger centre[4]{},inside[4]{},edge[4]{},outside[4]{};
+   [pixels getPixel:centre atX:100 y:499-int(base)];
+   [pixels getPixel:inside atX:101-diameter/2 y:499-int(base)];
+   [pixels getPixel:edge atX:100-diameter/2 y:499-int(base)];
+   [pixels getPixel:outside atX:99-diameter/2 y:499-int(base)];
+   assert(centre[3]==255 && centre[0]==centre[1] && centre[1]==centre[2]);
+   assert(centre[0]==(selected ? 0 : 255));
+   assert(selected ? inside[0]==0 : inside[0]>200);
+   assert(edge[3]>160 && edge[0]<25 && edge[1]<25 && edge[2]<25);
+   assert(!outside[3]);
+   [pixels release];
+ };
+ checkHandle(false,8);
+ pointScale=1.5f;assert([view refresh]);checkHandle(false,11);
+ pointScale=2;nonSelectedScale=0.5f;assert([view refresh]);checkHandle(false,8);
+ sendDrag(NSMakePoint(100,base),NSMakePoint(100,base));
+ checkHandle(true,14);
+ pointScale=4;nonSelectedScale=0.25f;assert([view refresh]);checkHandle(true,26);
+ cursorAt(NSMakePoint(91,base),0,"env_pt_move");
+ sendDrag(NSMakePoint(91,base),NSMakePoint(91,base));
+ assert(selection()==0);
+ hasScales=false;assert([view refresh]);checkHandle(true,8);
+ hasScales=true;pointScale=nonSelectedScale=1;assert([view refresh]);
+ assert(selection()==0 && bulkCalls==beforeSelect && undoBegin==beforeSelectUndo);
+ cursorAt(NSMakePoint(300,base-36),0,"env_pt_move");
+ assert(selection()==0);
+ sendDrag(NSMakePoint(300,base-36),NSMakePoint(300,base-36));
+ assert(selection()==1 && bulkCalls==beforeSelect && undoBegin==beforeSelectUndo);
+ accentRGB=0x204060;
+ assert([view refresh] && lastConverted==accentRGB && selection()==1);
+ sendDrag(NSMakePoint(450,200),NSMakePoint(450,200));assert(selection()==-1);
+ cursorAt(lift,0,"env_seg");
+ cursorAt(lift,4,"env_pt_bez");
+ cursorAt(lift,1,"env_addpt");
+ cursorAt(NSMakePoint(100,base),0,"env_pt_move");
+ cursorAt(NSMakePoint(100,base),4,"delete");
+ cursorAt(NSMakePoint(140,base+45),0,"env_pencil");
+ int writes=bulkCalls;
+ sendMouse(NSEventTypeLeftMouseDown,lift);
+ cursorAt(NSMakePoint(100,base),4,"env_seg");
+ sendMouse(NSEventTypeLeftMouseDragged,NSMakePoint(210,lift.y-36));
+ sendMouse(NSEventTypeLeftMouseUp,NSMakePoint(210,lift.y-36));
+ selectNote(view,0);
+ auto raised=[view handlesFor:editable];
+ assert(raised.size()==2 && raised.front().value==8704 && raised.back().value==9216);
+ assert(raised[0].tension==0.25 && raised[0].shape==5 && bulkCalls==writes+1);
+ lift.y-=36;
+ sendDrag(lift,lift,NSEventModifierFlagOption,2);
+ selectNote(view,0);
+ auto straight=[view handlesFor:editable];
+ assert(straight[0].shape==1 && straight[0].tension==0 && straight[0].value==8704 && straight[1].value==9216);
+ NSPoint midpoint=NSMakePoint(200,base-54);
+ remap=0;
+ sendDrag(midpoint,NSMakePoint(200,base-80));
+ assert(bulkCalls==writes+2);
+ remap=7;
+ cursorAt(midpoint,0,"env_pt_bez");
+ sendDrag(midpoint,NSMakePoint(200,base-74));
+ auto remapped=[view handlesFor:editable];
+ assert(remapped[0].shape==5 && remapped[0].tension==-0.25 && remapped[0].value==8704);
+ mouseSetting="1";
+ NSPoint env=NSMakePoint(200,base-36-36*mpe::shaped(100.0/199,5,-0.25));
+ sendDrag(env,NSMakePoint(200,env.y+36));
+ auto lowered=[view handlesFor:editable];
+ assert(lowered[0].value==8192 && lowered[1].value==8704 && lowered[0].tension==-0.25);
+ mouseSetting="";remap=-1;
+ NSPoint endPoint=NSMakePoint(300,base-36);
+ sendDrag(endPoint,endPoint,0,2);
+ auto reset=[view handlesFor:editable];
+ assert(reset.back().value==8192 && reset.front().tension==-0.25);
+ assert([view handlePitchKey:'0' modifiers:0]);
+ snapGrid=true;
+ NSPoint add=NSMakePoint(183,base);
+ sendDrag(add,add,NSEventModifierFlagShift);
+ auto inserted=[view handlesFor:editable];
+ assert(inserted.size()==3 && inserted[1].fraction==0.5 && selection()==1);
+ sendDrag(NSMakePoint(200,base),NSMakePoint(169,base-12),NSEventModifierFlagShift);
+ auto unsnapped=[view handlesFor:editable];
+ assert(selection()==1);
+ assert(unsnapped[1].fraction==0.345 && unsnapped[1].value==mpe::pitchValue(1));
+ sendDrag(NSMakePoint(169,base-12),NSMakePoint(181,base));
+ assert([view handlesFor:editable][1].fraction==0.5);
+ snapGrid=false;
+ for(int x:{150,250})sendDrag(NSMakePoint(x,base),NSMakePoint(x,base),0,2);
+ assert([view handlesFor:editable].size()==5);
+ writes=bulkCalls;int undos=undoBegin;
+ sendDrag(NSMakePoint(120,base+8),NSMakePoint(290,base-4),NSEventModifierFlagOption);
+ assert([view handlesFor:editable].size()==2 && bulkCalls==writes+1 && undoBegin==undos+1 && selection()==-1);
+ // A click without an actual edit must never rewrite MIDI.
+ sendDrag(NSMakePoint(100,base),NSMakePoint(100,base),0,2);
+ assert(bulkCalls==writes+1);
  // The replacement toolbar tool applies a deterministic natural vibrato to
  // the selected note in one undo step, preserving every note and its endpoints.
  assert(![view handlePitchKey:'C' modifiers:0]);
  assert([view handlePitchKey:'V' modifiers:0]);
  int beforeVibrato=undoBegin;
  sendMouse(NSEventTypeLeftMouseDown,NSMakePoint([view xFor:150],[view yFor:60]));
+ assert(tip.find("Hz")!=std::string::npos && tip.find("Ramp")!=std::string::npos);
  sendMouse(NSEventTypeLeftMouseUp,NSMakePoint([view xFor:150],[view yFor:60]));
+ assert(tip.empty());
  assert(undoBegin==beforeVibrato+1 && notes.size()==2 && notes[0].pitch==60);
  // Reapplying the tool reloads its persisted baseline instead of stacking.
  auto firstVibrato=ccs;
@@ -371,7 +628,37 @@ int main(int argc,char** argv) { @autoreleasepool {
  mpe::VibratoState stored;assert(stored.decode(std::find_if(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);})->message,editable));
  assert(std::abs(stored.start-0.35)<0.0001 && std::abs(stored.ramp-0.45)<0.0001);
  assert(stored.depth==35 && stored.rate==5.5 && std::count_if(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);})==1);
- // A direct pitch edit invalidates the saved vibrato layer.
+ auto bendAt=[](int tick) {
+   for(auto cc:ccs)if(cc.channel==1 && cc.type==0xe0 && cc.time==tick)return cc.a+(cc.b<<7);
+   return -1;
+ };
+
+ // A Smooth drag after vibrato must keep the linear wave outside the drag.
+ auto editWave=[&] {
+   assert([view handlePitchKey:'S' modifiers:0]);
+   auto wave=[view handlesFor:editable];
+   assert(wave.size()>4);
+   size_t i=wave.size()/2;
+   auto tick=[&](size_t j){return std::round(100+200*wave[j].fraction);};
+   double y=base-(wave[i].value-8192)*48.0*12/8192;
+   auto before=ccs;
+   sendDrag(NSMakePoint(tick(i),y),NSMakePoint(tick(i),y-12));
+   assert(bendAt(tick(i))>wave[i].value+150);
+   for(auto c:ccs)if(c.type==0xe0 && c.channel==1 && c.time<299)assert(c.shape==1);
+   for(auto c:before)if(c.type==0xe0 && c.channel==1 && (c.time<tick(i-1) || c.time>=tick(i+1)))
+     assert(std::any_of(ccs.begin(),ccs.end(),[&](auto d){
+       return d.type==c.type && d.channel==c.channel && d.time==c.time && d.a==c.a && d.b==c.b && d.shape==c.shape;
+     }));
+   assert(std::none_of(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);}));
+ };
+ editWave();
+ selectNote(view,0);
+ editWave();
+ // Flat also invalidates the saved vibrato layer.
+ assert([view handlePitchKey:'V' modifiers:0]);
+ sendMouse(NSEventTypeLeftMouseDown,timingPress);
+ sendMouse(NSEventTypeLeftMouseUp,timingPress);
+ assert(std::any_of(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);}));
  assert([view handlePitchKey:'0' modifiers:0]);assert(std::none_of(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);}));
  // A standard Smooth handle edit writes one native CC span. Check the
  // serialized events and the overlay after reloading the take.
@@ -430,10 +717,6 @@ int main(int argc,char** argv) { @autoreleasepool {
  checkFreehand();
  assert([view handlePitchKey:'0' modifiers:0]);
  // Snap affects the pitch of inserted handles and Freehand samples only.
- auto bendAt=[](int tick) {
-   for(auto cc:ccs)if(cc.channel==1 && cc.type==0xe0 && cc.time==tick)return cc.a+(cc.b<<7);
-   return -1;
- };
  assert([view handlePitchKey:'N' modifiers:0]);
  NSPoint middle=NSMakePoint(200,[view yFor:60]-20);
  sendMouse(NSEventTypeLeftMouseDown,middle,2);
@@ -482,7 +765,11 @@ int main(int argc,char** argv) { @autoreleasepool {
  auto saved=std::find_if(textEvents.begin(),textEvents.end(),[](auto e){return mpe::vibratoMetadata(e.message);});
  assert(saved!=textEvents.end() && stored.decode(saved->message,editable));
  assert(stored.anchors.size()==3 && stored.segments.size()==2);
- assert([view handlePitchKey:'0' modifiers:0]);
+ selectNote(view,0);
+ editWave();
+ assert([view handlePitchKey:'G' modifiers:0]);
+ int beforeFlat=undoBegin;
+ invoke(flatAction);assert(undoBegin==beforeFlat+1 && !toggle(segmentAction));
  assert([view handlePitchKey:'F' modifiers:0]);
  // Escape is consumed before native editor shortcuts. Even auto-repeat after
  // leaving edit mode stays swallowed until key-up. Then native keys resume.
@@ -491,6 +778,7 @@ int main(int argc,char** argv) { @autoreleasepool {
  assert(accelerator->translateAccel(&key,accelerator)==1);
  assert(editor.subviews.count==1 && editor.subviews[0]==view && toggle(registeredCommand)==0 && !timer.valid);
  assert(![view acceptsFirstResponder] && [view hitTest:NSMakePoint(120,152)]==nil);
+ assert(!view.trackingAreas.count);outsideGrid(NSMakePoint(100,12));
  key.lParam=LPARAM(1)<<30;assert(accelerator->translateAccel(&key,accelerator)==1);key.lParam=0;
  key.message=WM_KEYUP;assert(accelerator->translateAccel(&key,accelerator)==1);
  key.message=WM_KEYDOWN;assert(accelerator->translateAccel(&key,accelerator)==0);
@@ -558,8 +846,9 @@ int main(int argc,char** argv) { @autoreleasepool {
  assert(chunkCalls==idleChunks && bulkCalls==previewWrites);
  [NSGraphicsContext restoreGraphicsState];[bitmap release];[timer release];
  ccs=mixedCCs;++revision;
- // The toggle reuses the same view and restores editing input.
- assert(hook(nullptr,registeredCommand,0,0,0,nullptr));
+ // A native tool button reuses the same view and restores editing input.
+ assert(!toggle(freeAction) && !toggle(smoothAction));
+ invoke(freeAction);assert(toggle(freeAction)==1);
  assert(editor.subviews.count==1 && editor.subviews[0]==view && toggle(registeredCommand)==1 && [view acceptsFirstResponder]);
  // Moving a note to an MPE member must not bake in the shared bend.
  selectNote(view,2);

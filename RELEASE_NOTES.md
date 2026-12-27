@@ -1,11 +1,21 @@
-**REAPER MPE 0.4.0** makes pitch bends easier to edit in REAPER’s pitch bend lane and fixes gaps in the Windows overlay during playback.
+# REAPER MPE Editor 0.5.0
+
+Smooth is now the starting tool. With REAPER’s default MIDI CC mouse modifiers, **drag a segment to move it** and **Alt/Option-drag to bend it**.
 
 ## What’s new
 
-- **Fewer pitch points.** A straight line between handles or a standard Smooth bend now uses just two points. REAPER interpolates between them using its native Linear, Slow start/end, Fast start or Fast end shapes. Custom curves use extra points where needed. Older projects keep their existing MIDI until you edit a curve.
-- **Windows playback fix.** The playhead could leave gaps in pitch curves and toolbar text until you clicked in the editor. The overlay now draws separately from the piano roll so both stay visible during playback and after you stop.
-- **Show or hide faint curves** with **MPE: Toggle faint pitch curves when not editing** in the Main or MIDI Editor action list. The preview starts on and remembers your choice across restarts. Turning it off also stops the preview scroll timer. Curves remain visible while editing.
-- **Channel 1 bends** stay in REAPER’s pitch bend lane and keep their original playback behaviour. Only MPE member channels 2–16 supply bend data for the per-note curves. This prevents ordinary channel 1 bends from appearing exaggerated.
+- **Edit vibrato points in Smooth.** Moving a point keeps the linear pitch bends and preserves the vibrato samples beyond the neighbouring handles, even when REAPER’s default CC shape is Square.
+- **Follow REAPER’s mouse modifiers.** Right-click in the piano roll to choose MIDI CC or track-envelope point and segment assignments. Changes in Preferences apply on the next gesture. The extension remembers your choice and never edits your REAPER mouse assignments.
+- **Edit one point or segment.** Double-click a point to return it to the original note pitch. Alt/Option-double-click a segment to straighten it. The right-click menu also offers these commands.
+- **Snap in time.** Moving and inserting points follows the MIDI editor grid when snap is on. Shift-drag a point to bypass it. N continues to control pitch snapping independently.
+- **Erase several points at once.** Alt/Option-drag from empty space or an interior point. Both endpoints are protected, and Undo restores the entire sweep.
+- **Select a point.** White handles with black outlines turn solid black when selected. Hovering changes only the cursor, which follows the assigned action and respects custom REAPER cursors.
+- **Larger handles.** The white centre defaults to 6 pixels across, matching a MIDI CC point. The black outline brings the total diameter to 8 pixels. Both envelope point scaling settings in REAPER’s Appearance preferences still apply.
+- **Switch tools without moving labels.** The pitch toolbar uses colour and an underline to show the active tool. Moving from the note grid to the exposed ruler restores REAPER’s cursor without a click.
+- **Collapse the pitch toolbar.** The tools appear in the MIDI ruler only during pitch editing. Click the arrow to collapse or expand them. REAPER handles cursors and mouse input everywhere on the exposed ruler, keyboard, CC lanes and scrollbars.
+- **Keep your custom layout.** The extension leaves REAPER’s toolbars unchanged. Freehand, Smooth, note and segment vibrato, pitch snap and Flat remain available as MIDI Editor actions. The active tool and snap buttons follow keyboard changes. Vibrato settings appear beside the pointer during edits.
+
+The README lists default gestures and supported remaps. Custom commands, scripts, property dialogs and multi-point selection are outside this release. Freehand still paints across the curve. Press F to use it.
 
 ## Installation
 

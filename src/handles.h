@@ -26,7 +26,8 @@ inline std::vector<Bend> reduceSamples(const std::vector<Bend>& samples,double t
    if(error<=tolerance) index=a;
    if(index!=a) { keep[index]=true;stack.push_back({a,index});stack.push_back({index,b}); }
  }
- std::vector<Bend> out;for(size_t i=0;i<samples.size();++i)if(keep[i])out.push_back({samples[i].fraction,samples[i].value});
+ // Keep the outgoing CC shape and tension. A value-only Bend defaults to Square.
+ std::vector<Bend> out;for(size_t i=0;i<samples.size();++i)if(keep[i])out.push_back(samples[i]);
  return out;
 }
 // Reduce MIDI samples to editable anchors, retaining extrema and endpoints.
@@ -88,26 +89,33 @@ inline std::vector<Bend> pitchHandles(const std::vector<PitchEvent>& data,const 
  auto at=[&](double time){return std::lower_bound(data.begin(),data.end(),time,
    [](const PitchEvent& e,double t){return e.time<t;});};
  auto first=at(note.start),stop=at(note.end);
- if(stop-first>=2 && stop-first<=64 &&
+ if(stop-first>=2 &&
     ((first->time==note.start && (stop-1)->time==note.end-1) ||
      std::any_of(first,stop-1,[](const PitchEvent& e){return e.shape==5;}))) {
    std::vector<Bend> anchors;
-   for(auto it=first;it!=stop;++it) {
+   // For a dense wave, simplify real CCs so handles land on the same MIDI
+   // ticks and carry the same shapes before and after reloading the take.
+   auto count=std::min<size_t>(stop-first,4097);
+   for(size_t i=0;i<count;++i) {
+     auto it=first+i*(stop-first-1)/(count-1);
      if(it!=first && it->time==(it-1)->time)break;
      double f=it->time==note.end-1 ? 1 : (it->time-note.start)/(note.end-note.start);
      anchors.push_back({f,it->value,it->shape==5 ? it->tension : 0,it->shape});
    }
-   if(anchors.size()==size_t(stop-first)) {
+   if(anchors.size()==count) {
      // Keep the editor's note-edge handles even for an inset native span.
      if(anchors.front().fraction>0)anchors.insert(anchors.begin(),{0,int(std::lround(noteValueAt(data,note,note.start)))});
      if(anchors.back().fraction<1)anchors.push_back({1,int(std::lround(noteValueAt(data,note,note.end)))});
      if(anchors.size()<=64)return anchors;
+     return handles(anchors,20,smooth);
    }
  }
  std::vector<Bend> samples;
  for(int i=0;i<=512;++i) {
    double f=i/512.0,t=note.start+f*(note.end-note.start);
-   samples.push_back({f,int(std::lround(noteValueAt(data,note,t)))});
+   auto next=std::upper_bound(first,stop,t,[](double t,const PitchEvent& e){return t<e.time;});
+   int shape=next!=first && next!=stop && (next-1)->shape!=0 ? 1 : 0;
+   samples.push_back({f,int(std::lround(noteValueAt(data,note,t))),0,shape});
  }
  return handles(samples,20,smooth);
 }
@@ -127,15 +135,31 @@ inline void reshapeSegment(Bend& a,const Bend& b,double initial,double upPixels)
  // Store the same precision as REAPER's CCBZ attachment.
  if(a.shape==5)a.tension=std::abs(a.tension)<1e-12 ? 0 : float(a.tension);
 }
+struct HandleSizes {
+ // Scale the CC-sized fill. The outline adds 1 px per side at every scale.
+ static constexpr double fillDiameter=6;
+ static constexpr double defaultDiameter=fillDiameter+2;
+ double selected=defaultDiameter,normal=defaultDiameter;
+ static HandleSizes scaled(double scale,double unselected) {
+   auto diameter=[](double s){return s>0 ? fillDiameter*s+2 : 0;};
+   return {diameter(scale),diameter(scale*unselected)};
+ }
+ double grabRadius(bool chosen)const {
+   return std::max(7.0,(chosen ? selected : normal)*0.5+2);
+ }
+ // Align the outer edge to the pixel grid for crisp small circles.
+ static double origin(double centre,double diameter){return std::round(centre-diameter*0.5);}
+};
 // Closely spaced handles can share a hit area. Pick the one under the
 // pointer rather than the first one in time.
 template<class X,class Y>
-int nearestHandle(const std::vector<Bend>& nodes,double x,double y,X xFor,Y yFor) {
+int nearestHandle(const std::vector<Bend>& nodes,double x,double y,X xFor,Y yFor,
+                  HandleSizes sizes={},int selected=-1) {
  int nearest=-1;
- double best=7;
+ double best=0;
  for(size_t i=0;i<nodes.size();++i) {
    double distance=std::hypot(x-xFor(nodes[i].fraction),y-yFor(nodes[i].value));
-   if(distance<=best){nearest=int(i);best=distance;}
+   if(distance<=sizes.grabRadius(int(i)==selected) && (nearest<0 || distance<=best)){nearest=int(i);best=distance;}
  }
  return nearest;
 }
@@ -273,12 +297,31 @@ inline std::vector<Bend> midiHandleCurve(const std::vector<Bend>& nodes,bool smo
 // When both anchors already exist only the left CC owns the new shape.
 // Do not regenerate other segments, including any synthetic edge handles.
 inline std::vector<Bend> handleEdit(const std::vector<Bend>& nodes,bool smooth,const Note& note,
-                                    const std::vector<PitchEvent>& data,int segment,int target,PitchRange& range) {
- if(smooth && target==note.channel && segment>=0 && size_t(segment+1)<nodes.size() && nodes[segment].shape==5) {
+                                    const std::vector<PitchEvent>& data,int segment,int target,PitchRange& range,bool preserve=false,
+                                    int movedPoint=-1) {
+ auto at=[&](double t){return std::lower_bound(data.begin(),data.end(),t,
+   [](const PitchEvent& e,double pos){return e.time<pos;});};
+ // Vibrato can have many more CCs than visible handles. Replace only the
+ // spans touching the moved point. The right neighbour owns the next span.
+ if(preserve && target==note.channel && movedPoint>=0 && movedPoint<int(nodes.size()) &&
+    at(note.end)-at(note.start)>int(nodes.size())) {
+   int left=std::max(0,movedPoint-1),right=std::min(int(nodes.size())-1,movedPoint+1);
+   auto tick=[&](int i){return bendTick(note.start+nodes[i].fraction*(note.end-note.start),note.start,note.end);};
+   auto matches=[&](int i){
+     auto it=at(tick(i));
+     return it!=data.end() && it->time==tick(i) && it->value==nodes[i].value;
+   };
+   if((left==movedPoint || matches(left)) && (right==movedPoint || matches(right))) {
+     std::vector<Bend> patch(nodes.begin()+left,nodes.begin()+right+1);
+     patch.back().retained=right!=movedPoint;
+     range={tick(left),tick(right)-(patch.back().retained ? 1 : 0)};
+     return patch;
+   }
+ }
+ if((smooth || preserve) && target==note.channel && segment>=0 && size_t(segment+1)<nodes.size() &&
+    (nodes[segment].shape==5 || (preserve && nodes[segment].shape==1))) {
    auto pair=ticks({nodes[segment],nodes[segment+1]},note.start,note.end);
    if(pair.size()==2) {
-     auto at=[&](double t){return std::lower_bound(data.begin(),data.end(),t,
-       [](const PitchEvent& e,double pos){return e.time<pos;});};
      auto it=at(pair.front().fraction);
      // If older MIDI has extra samples elsewhere on this note, rebuild it
      // from its saved handles on the first edit, even for a tension drag.
@@ -292,22 +335,35 @@ inline std::vector<Bend> handleEdit(const std::vector<Bend>& nodes,bool smooth,c
      }
    }
  }
+ // Native point edits keep the other CC shapes, including custom tensions.
+ // A bowed level span needs a new peak because CC endpoints are equal.
+ if(preserve) {
+   if(segment<0 || size_t(segment+1)>=nodes.size() || nodes[segment].shape!=0 || nodes[segment].tension==0)return nodes;
+   auto result=nodes;
+   auto pair=midiHandleCurve({nodes[segment],nodes[segment+1]},true,note.start,note.end);
+   if(pair.size()==3 && nodes.size()<64) {
+     result[segment]=pair.front();
+     result.insert(result.begin()+segment+1,pair[1]);
+   }
+   return result;
+ }
  return midiHandleCurve(nodes,smooth,note.start,note.end);
 }
 
 // A tension-only edit carries a retained right endpoint and leaves the
 // other anchors alone. Full edits share their tick-aligned points with MIDI.
 inline const std::vector<Bend>& committedHandles(const std::vector<Bend>& input,const std::vector<Bend>& bends) {
- return bends.size()<2 || bends.back().retained ? input : bends;
+ return bends.size()<2 || bends.back().retained || bends.front().fraction>0 ? input : bends;
 }
 
 // Use the same tick positions and neighbouring CCs while dragging as after
 // release. Only the display receives samples, never the MIDI stream.
 inline std::vector<Bend> previewHandles(const std::vector<Bend>& nodes,bool smooth,
-                                       const Note& note,const std::vector<PitchEvent>& data,int segment=-1) {
- if(!smooth)return handleCurve(nodes,false);
+                                       const Note& note,const std::vector<PitchEvent>& data,int segment=-1,bool preserve=false,
+                                       int movedPoint=-1) {
+ if(!smooth && !preserve)return handleCurve(nodes,false);
  PitchRange range{note.start,note.end-1};
- auto curve=handleEdit(nodes,true,note,data,segment,note.channel,range);
+ auto curve=handleEdit(nodes,true,note,data,segment,note.channel,range,preserve,movedPoint);
  auto timed=ticks(curve,note.start,note.end);
  if(timed.empty())return {};
  auto at=[&](double time){return std::lower_bound(data.begin(),data.end(),time,

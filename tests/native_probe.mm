@@ -14,6 +14,7 @@
 #define REAPERAPI_WANT_GetActiveTake
 #define REAPERAPI_WANT_MIDI_InsertNote
 #define REAPERAPI_WANT_MIDI_CountEvts
+#define REAPERAPI_WANT_MIDI_GetCC
 #define REAPERAPI_WANT_MIDI_GetNote
 #define REAPERAPI_WANT_MIDI_SetNote
 #define REAPERAPI_WANT_MIDI_SelectAll
@@ -26,6 +27,7 @@
 #undef min
 #undef max
 #include "curve.h"
+#include "view_state.h"
 #include "midi_batch.h"
 #include <fstream>
 #include <iterator>
@@ -35,6 +37,7 @@
 #include <chrono>
 static reaper_plugin_info_t* host;
 @interface NSView (NativeProbe)
+- (NSCursor*)pitchCursorAt:(NSPoint)p mask:(int)mask;
 - (bool)refresh;
 - (std::vector<mpe::Bend>)drawnCurve:(const mpe::Note&)note;
 - (void)commitCurve:(const std::vector<mpe::Bend>&)bends;
@@ -137,6 +140,46 @@ static void probe() {
    say("notes verified");
  }
  fprintf(log,"commit average=%.3f ms max=%.3f ms\n",totalMs/30,maxMs);
+ // Use a fixed viewport for a real host mouse assignment and MIDI round trip.
+ // No live editor or user mouse events are needed.
+ [overlay handlePitchKey:'0' modifiers:0];
+ [overlay handlePitchKey:'S' modifiers:0];
+ auto first=readNotes(take).front();
+ double zoom=300/(first.end-first.start);
+ mpe::ViewState view{first.start-100/zoom,zoom,first.pitch+10.0,12,0,0};
+ assign("view",&view,sizeof(view));
+ // Compare actual REAPER-owned cursor handles, including any overrides.
+ auto loadCursor=(HCURSOR(*)(void*,const char*,const char*))host->GetFunc("LoadThemeCursor");
+ if(loadCursor) {
+   auto matches=[&](double x,double y,int mask,const char* name) {
+     auto expected=loadCursor(nullptr,nullptr,name);
+     auto observed=[overlay pitchCursorAt:NSMakePoint(x,y) mask:mask];
+     return expected && (HCURSOR)observed==expected;
+   };
+   if(!matches(100,188,0,"env_pt_move") || !matches(100,188,4,"delete") ||
+      !matches(250,188,0,"env_seg") || !matches(250,188,4,"env_pt_bez") ||
+      !matches(250,188,1,"env_addpt") || !matches(250,240,0,"env_pencil")) {
+     say("FAIL: native cursor identity");fclose(log);return;
+   }
+   say("PASSING native cursor identity for points, segments, curvature, insertion, drawing and deletion");
+ }
+ auto mouse=[&](NSEventType type,double y) {
+   NSPoint location=[overlay convertPoint:NSMakePoint(250,y) toView:nil];
+   auto event=[NSEvent mouseEventWithType:type location:location modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:0 clickCount:1 pressure:1];
+   if(type==NSEventTypeLeftMouseDown)[overlay mouseDown:event];
+   else if(type==NSEventTypeLeftMouseDragged)[overlay mouseDragged:event];
+   else [overlay mouseUp:event];
+ };
+ mouse(NSEventTypeLeftMouseDown,188);mouse(NSEventTypeLeftMouseDragged,152);mouse(NSEventTypeLeftMouseUp,152);
+ int count,cc,text,matched=0;
+ MIDI_CountEvts(take,&count,&cc,&text);
+ for(int i=0;i<cc;++i) {
+   int type,ch,a,b;bool sel,muted;double tick;
+   if(MIDI_GetCC(take,i,&sel,&muted,&tick,&type,&ch,&a,&b) && type==0xe0 && ch==first.channel &&
+      (tick==first.start || tick==first.end-1) && a+(b<<7)==8704)++matched;
+ }
+ if(matched!=2 || count!=int(before.size())){say("FAIL: native CC segment drag");fclose(log);return;}
+ say("Native CC segment moved both endpoints by three semitones");
  [overlay release];say("PASS: 30 production freehand/smooth/vibrato commits; all original notes preserved");fclose(log);
 }
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE,reaper_plugin_info_t* rec) {

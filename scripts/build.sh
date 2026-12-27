@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
+clang++ -std=c++17 -O2 -Wall -Wextra -Isrc tests/envelope_mouse_test.cpp -o build/envelope_mouse_test
+./build/envelope_mouse_test
 clang++ -std=c++17 -O2 -Wall -Wextra -Isrc tests/vibrato_test.cpp -o build/vibrato_test
 ./build/vibrato_test
 clang++ -std=c++17 -O2 -Wall -Wextra -Isrc tests/midi_batch_test.cpp -o build/midi_batch_test

@@ -14,11 +14,26 @@ struct OverlayTest {
 };
 }
 
+static int rulerEvents=0;
+static LRESULT CALLBACK nativeRuler(HWND window,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR) {
+ if(msg==WM_RBUTTONDOWN || msg==WM_RBUTTONUP){++rulerEvents;return 0;}
+ if(msg==WM_LBUTTONDOWN){SetCapture(window);++rulerEvents;return 0;}
+ if(msg==WM_MOUSEMOVE && (w&MK_LBUTTON)){++rulerEvents;return 0;}
+ if(msg==WM_LBUTTONUP){++rulerEvents;ReleaseCapture();return 0;}
+ return DefSubclassProc(window,msg,w,l);
+}
 static int transport=0;
 static int playState(ReaProject*) {return transport;}
 static void refreshToolbar(int,int) {}
 
 int main() {
+ assert(Editor::cursorFor(mpe::Motion::Curve)==LoadCursor(nullptr,IDC_SIZEWE));
+ mpe::loadThemeCursor=[](void* module,const char* resource,const char* name) -> HCURSOR {
+  assert(!module && !resource && !strcmp(name,"env_addpt"));
+  return LoadCursor(nullptr,IDC_IBEAM);
+ };
+ assert(Editor::cursorFor(mpe::Motion::Insert)==LoadCursor(nullptr,IDC_IBEAM));
+ mpe::loadThemeCursor=nullptr;
  Gdiplus::GdiplusStartupInput startup;
  assert(Gdiplus::GdiplusStartup(&gdiplusToken,&startup,nullptr)==Gdiplus::Ok);
  HWND piano=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,800,300,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
@@ -34,7 +49,44 @@ int main() {
  editor->notes.push_back({0,1,60,60,740,false,false});
  editor->events.push_back({0,1,8704,0,60,0,false});
  editor->reindex();
+ assert(SetWindowSubclass(piano,nativeRuler,1,0));
  assert(SetWindowSubclass(piano,pianoProc,overlayId,0));
+ // A native ruler drag captures the same window used by the overlay.
+ // The entire gesture, including release, must reach REAPER.
+ editor->view.lanesHeight=80;
+ assert(!editor->inGrid({400,61}) && editor->inGrid({400,62}));
+ assert(!editor->inGrid({-1,110}) && !editor->inGrid({790,110}));
+ assert(editor->inGrid({300,203}) && !editor->inGrid({300,204}));
+ auto clickBar=[&](int x){
+  SendMessageW(piano,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(x,12));
+  SendMessageW(piano,WM_LBUTTONUP,0,MAKELPARAM(x,12));
+  assert(!editor->captured && !editor->pressedTool && GetCapture()!=piano);
+ };
+ assert(!editor->toolAt({5,12}) && !editor->toolAt({590,12}) && !editor->toolAt({230,29}));
+ assert(editor->toolAt({60,12})=='F' && editor->toolAt({550,12})==27);
+ clickBar(60);assert(!editor->smooth);
+ clickBar(150);assert(editor->smooth);
+ clickBar(15);assert(editor->folded && !editor->toolAt({30,12}));
+ assert(!rulerEvents);
+ SendMessageW(piano,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(300,12));
+ assert(GetCapture()==piano && !editor->captured);
+ SendMessageW(piano,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(310,80));
+ SendMessageW(piano,WM_LBUTTONUP,0,MAKELPARAM(320,80));
+ assert(rulerEvents==3 && GetCapture()!=piano);
+ clickBar(15);assert(!editor->folded);
+ SendMessageW(piano,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(640,12));
+ SendMessageW(piano,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(310,12));
+ SendMessageW(piano,WM_LBUTTONUP,0,MAKELPARAM(60,12));
+ assert(rulerEvents==6 && editor->smooth && GetCapture()!=piano);
+ SendMessageW(piano,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(350,240));
+ SendMessageW(piano,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(350,252));
+ SendMessageW(piano,WM_LBUTTONUP,0,MAKELPARAM(350,252));
+ assert(rulerEvents==9 && GetCapture()!=piano && !editor->captured);
+ SendMessageW(piano,WM_RBUTTONDOWN,MK_RBUTTON,MAKELPARAM(300,240));
+ SendMessageW(piano,WM_RBUTTONUP,0,MAKELPARAM(300,100));
+ assert(rulerEvents==11 && !editor->rightPressed);
+ RemoveWindowSubclass(piano,nativeRuler,1);
+ editor->theme.accent={26,188,152};
  editor->present();
  HWND layer=GetWindow(piano,GW_CHILD);
  assert(layer && !editor->fallback);
@@ -42,9 +94,23 @@ int main() {
  assert((styles&WS_EX_LAYERED) && (styles&WS_EX_TRANSPARENT) && (styles&WS_EX_NOACTIVATE));
  auto before=mpe::OverlayTest::snapshot(editor->overlay);
  assert(before.size()==800*300);
- assert((before[10*800+10]>>24)==255); // toolbar
+ assert(before[10*800+10]!=0 && before[240*800+10]==0);
+ assert(!before[10*800+590] && !before[29*800+10]);
+ assert(before[180*800+10]==0); // no toolbar covering the bottom notes
+ editor->selected=0;editor->redraw();editor->present();
+ auto normal=mpe::OverlayTest::snapshot(editor->overlay);
+ assert(normal[116*800+60]==0xffffffff);
+ assert((normal[116*800+57]&0xff)>200);
+ assert((normal[116*800+56]>>24)>0 && !(normal[116*800+56]&0xffffff));
+ assert(!normal[116*800+55]);
+ editor->selectedPoint=0;editor->redraw();editor->present();
+ assert(mpe::OverlayTest::snapshot(editor->overlay)[116*800+60]==0xff000000);
+ editor->theme.handles=mpe::HandleSizes::scaled(2,0.5);editor->redraw();editor->present();
+ assert(mpe::OverlayTest::snapshot(editor->overlay)[116*800+57]==0xff000000);
+ editor->theme.handles={};
+ editor->selectedPoint=-1;editor->selected=-1;editor->redraw();editor->present();
  assert((before[116*800+100]>>24)>0);  // +3 semitone pitch line
- assert(before[200*800+100]==0);        // native background shows through
+ assert(before[150*800+100]==0);        // native background shows through
 
  // Simulate successive narrow direct playhead restores and partial paints.
  HDC dc=GetDC(piano);assert(dc);

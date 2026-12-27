@@ -224,6 +224,34 @@ int main() {
  assert(peak.size()==3 && peak[0].shape==2 && peak[1].shape==2 && peak[2].shape==0);
  auto tiny=mpe::midiHandleCurve({{0,8192},{0.5,8704},{1,9216}},true,5,6);
  assert(tiny.size()==1 && tiny.back().value==9216 && tiny.back().shape==0);
+ // Moving a boundary point of a dense wave leaves the other samples intact.
+ // Preserve native shapes (including real Square and Bézier) on reload.
+ {
+   mpe::Note note{0,1,60,100,301,true,false};
+   std::vector<mpe::PitchEvent> wave;
+   for(int i=0;i<=100;++i) {
+     int shape=i==100 || i==25 ? 0 : i==75 ? 5 : 1;
+     int value=8192+20*(std::abs(i%50-25)-25);
+     wave.push_back({i,1,value,shape,100.+2*i,shape==5 ? .25 : 0,false});
+   }
+   auto nodes=mpe::pitchHandles(wave,note,true);
+   assert(nodes.size()==5 && nodes[0].shape==1 && nodes[1].shape==0);
+   assert(nodes[3].shape==5 && nodes[3].tension==.25);
+   for(int i:{0,4}) {
+     auto edited=nodes;
+     edited[i].value+=100;
+     auto data=wave;
+     mpe::PitchRange range{100,300};
+     auto patch=mpe::handleEdit(edited,true,note,data,-1,1,range,true,i);
+     assert(patch.size()==2 && mpe::committedHandles(edited,patch).size()==nodes.size());
+     assert(range.first==(i ? 250 : 100) && range.last==(i ? 300 : 149));
+     mpe::patchPitch(data,note,1,patch,range);
+     for(auto cc:wave)if(!range.includes(cc.time))
+       assert(std::any_of(data.begin(),data.end(),[&](auto e){
+         return e.time==cc.time && e.value==cc.value && e.shape==cc.shape && e.tension==cc.tension;
+       }));
+   }
+ }
  // Older sampled curves still recover their original editable handles.
  for(auto controls:std::vector<std::vector<mpe::Bend>>{
      {{0,8192,0.4},{1,8704}},{{0,8192,-0.8},{1,8192}},{{0,8192},{0.5,8500},{1,9150}}}) {

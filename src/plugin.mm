@@ -4,6 +4,8 @@
 #undef max
 #include "curve.h"
 #include "handles.h"
+#include "envelope_host.h"
+#include "overlay_ui.h"
 #include "curve_state.h"
 #include "vibrato.h"
 #include "vibrato_state.h"
@@ -13,6 +15,7 @@
 #include "pitch_preview.h"
 #include "preview_viewport.h"
 #include "preview_action.h"
+#include "pitch_actions.h"
 #include "performance.h"
 #include <cstdio>
 #include "view_state.h"
@@ -22,8 +25,13 @@
 #include <iomanip>
 #include <array>
 #include <dispatch/dispatch.h>
+static int mouseMask(NSEventModifierFlags flags) {
+ return ((flags&NSEventModifierFlagShift) ? 1 : 0) | ((flags&NSEventModifierFlagCommand) ? 2 : 0) |
+        ((flags&NSEventModifierFlagOption) ? 4 : 0) | ((flags&NSEventModifierFlagControl) ? 8 : 0);
+}
 static reaper_plugin_info_t* host;
 static mpe::PreviewAction previewAction;
+static mpe::PitchActions pitchActions;
 static int command, midiCommand;
 static gaccel_register_t action{};
 static custom_action_register_t midiAction{32060,"MPE_DRAW_PITCH_TOGGLE_MIDI","MPE: Toggle per-note pitch editing",nullptr};
@@ -48,7 +56,9 @@ static bool readPitchHash(MediaItem_Take* take,char* output,int size) {return mp
  std::vector<mpe::Note> notes;
  std::vector<mpe::PitchEvent> events;
  std::array<std::vector<mpe::PitchEvent>,16> audibleEvents,allEvents;
- NSTrackingArea* pitchTracking;
+ NSTrackingArea *pitchTracking,*barTracking;
+ bool folded;
+ int pressedTool;
  NSTimer* viewTimer;
  bool editing,hasPitch,previewDirty;
  mpe::PreviewViewport previewViewport;
@@ -61,7 +71,12 @@ static bool readPitchHash(MediaItem_Take* take,char* output,int size) {return mp
  int loadedRevision;
  bool modelLoaded;
  int selected, handleIndex, segmentIndex;
- double pressTension;
+ mpe::EnvelopeDrag gesture;
+ int selectedPoint;
+ mpe::VibratoTip vibratoTip;
+ mpe::OverlayTheme theme;
+ bool drawOverride;
+ NSInteger menuChoice;
  std::vector<mpe::CurveState> curveStates;
  bool vibratoTool;
  double vibratoDepth,vibratoRate,pressDepth,pressRate;
@@ -73,13 +88,16 @@ static bool readPitchHash(MediaItem_Take* take,char* output,int size) {return mp
  int cachedHandleNote;
  bool cachedHandleSmooth;
  std::string cachedHandleHash;
- bool smooth, dragging, pendingHandleInsert, used[16];
+ bool smooth, dragging, used[16];
  NSPoint press;
  NSSize oldSize;
  char hash[128],dragHash[128];
 }
 - (std::vector<mpe::Bend>)handlesFor:(const mpe::Note&)note;
 - (mpe::Note*)selectedNote;
+- (NSRect)noteArea;
+- (mpe::PitchBar)pitchBar;
+- (NSRect)barRect;
 - (void)reindexEvents;
 - (bool)readMidi:(std::vector<char>&)output expectedNotes:(int)expected;
 - (bool)refresh;
@@ -95,7 +113,9 @@ static bool readPitchHash(MediaItem_Take* take,char* output,int size) {return mp
 static MPEPitchView* overlay;
 static int toggleState(int cmd) {
  if(previewAction.matches(cmd))return previewAction.enabled;
- return cmd==command || cmd==midiCommand ? (overlay && overlay->editing ? 1 : 0) : -1;
+ if(cmd==command || cmd==midiCommand)return overlay && overlay->editing;
+ return pitchActions.state(cmd,overlay && overlay->editing,overlay && overlay->smooth,overlay && overlay->vibratoTool,
+                           overlay && overlay->segmentVibrato,overlay && overlay->snapPitch);
 }
 static NSView* asView(HWND handle) {
  id object=(id)handle;
@@ -105,7 +125,7 @@ static NSView* asView(HWND handle) {
 @implementation MPEPitchView
 - (instancetype)initWithFrame:(NSRect)frame {
  self=[super initWithFrame:frame];
- if(self) {editing=true;previewDirty=true;selected=-1;handleIndex=-1;segmentIndex=-1;cachedHandleNote=-1;vibratoDepth=35;vibratoRate=5.5;vibratoStart=0.15;vibratoRamp=0.35;}
+ if(self) {selectedPoint=-1;smooth=true;editing=true;previewDirty=true;selected=-1;handleIndex=-1;segmentIndex=-1;cachedHandleNote=-1;vibratoDepth=35;vibratoRate=5.5;vibratoStart=0.15;vibratoRamp=0.35;}
  return self;
 }
 - (void)dealloc {
@@ -115,27 +135,76 @@ static NSView* asView(HWND handle) {
 - (BOOL)isFlipped { return YES; }
 - (BOOL)isOpaque { return NO; }
 - (BOOL)acceptsFirstResponder { return editing; }
-- (void)resetCursorRects {
- [super resetCursorRects];
- if(!editing)return;
- [self addCursorRect:[self noteArea] cursor:NSCursor.crosshairCursor];
- [self addCursorRect:NSMakeRect(6,2,618,27) cursor:NSCursor.arrowCursor];
+- (mpe::PitchBar)pitchBar {
+ return mpe::PitchBar(int(NSMaxX([self noteArea])),folded);
+}
+- (NSRect)barRect {
+ auto bar=[self pitchBar];
+ return NSMakeRect(bar.x,bar.y,bar.width,bar.height);
+}
+- (void)syncTrackingArea {
+ auto track=[&](NSTrackingArea*& tracking,NSRect area) {
+   if(tracking && editing && NSEqualRects(tracking.rect,area))return;
+   if(tracking){[self removeTrackingArea:tracking];[tracking release];tracking=nil;}
+   if(!editing || NSIsEmptyRect(area))return;
+   tracking=[[NSTrackingArea alloc] initWithRect:area options:NSTrackingMouseMoved|NSTrackingMouseEnteredAndExited|NSTrackingCursorUpdate|NSTrackingActiveInKeyWindow owner:self userInfo:nil];
+   [self addTrackingArea:tracking];
+ };
+ track(pitchTracking,[self noteArea]);
+ track(barTracking,[self barRect]);
 }
 - (void)updateTrackingAreas {
- [super updateTrackingAreas];
- if(pitchTracking) { [self removeTrackingArea:pitchTracking]; [pitchTracking release]; pitchTracking=nil; }
- if(!editing)return;
- pitchTracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved|NSTrackingMouseEnteredAndExited|NSTrackingCursorUpdate|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:self userInfo:nil];
- [self addTrackingArea:pitchTracking];
+ [super updateTrackingAreas];[self syncTrackingArea];
+}
+- (double)tickAt:(double)x {
+ return view.beats() ? view.left+x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+x/view.zoom);
+}
+- (mpe::Hit)targetAt:(NSPoint)p {
+ auto n=[self selectedNote];
+ if(!n || vibratoTool || view.zoom<=0 || !NSPointInRect(p,[self noteArea]))return {};
+ mpe::Geometry geo{*n,[self yFor:n->pitch],view.rowHeight,theme.handles,selectedPoint};
+ return geo.hit([self handlesFor:*n],n->muted ? allEvents[n->channel] : audibleEvents[n->channel],
+                {p.x,p.y},[self tickAt:p.x],[&](double t){return [self xFor:t];});
+}
+- (NSCursor*)pitchCursorAt:(NSPoint)p mask:(int)mask {
+ if(!editing)return nil;
+ using M=mpe::Motion;
+ M motion;
+ if(handleIndex>=0)motion=gesture.cursorMotion();
+ else if(!points.empty())motion=vibratoTool ? M::Move : M::Draw;
+ else {
+   if(NSPointInRect(p,[self barRect]))return NSCursor.arrowCursor;
+   if(!NSPointInRect(p,[self noteArea]))return nil;
+   motion=mpe::hoverMotion([self targetAt:p],mask,smooth,vibratoTool);
+ }
+ if(auto native=mpe::themeCursor(motion))return (NSCursor*)native;
+ switch(motion) {
+   case M::Lift:case M::Vertical:return NSCursor.resizeUpDownCursor;
+   case M::Curve:case M::Horizontal:return NSCursor.resizeLeftRightCursor;
+   case M::Move:case M::Axis:return NSCursor.openHandCursor;
+   case M::Erase:return NSCursor.disappearingItemCursor;
+   case M::Copy:return NSCursor.dragCopyCursor;
+   case M::Draw:case M::Insert:return NSCursor.crosshairCursor;
+   default:return NSCursor.arrowCursor;
+ }
 }
 - (void)updatePitchCursor {
+ if(!editing || !self.window.isKeyWindow)return;
  NSPoint p=[self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
- [(NSPointInRect(p,[self noteArea]) ? NSCursor.crosshairCursor : NSCursor.arrowCursor) set];
+ // A nil cursor leaves the exposed ruler and other SWELL controls alone.
+ [[self pitchCursorAt:p mask:mouseMask(NSEvent.modifierFlags)] set];
 }
+- (void)flagsChanged:(NSEvent*)event { [super flagsChanged:event];[self updatePitchCursor]; }
 - (void)cursorUpdate:(NSEvent*)event { [self updatePitchCursor]; }
-- (void)mouseMoved:(NSEvent*)event { [self updatePitchCursor]; }
+- (void)mouseMoved:(NSEvent*)event {
+ // AppKit can send moves to the first responder even after the pointer has
+ // left both tracking areas. SWELL needs the move to run WM_SETCURSOR.
+ NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
+ NSCursor* cursor=[self pitchCursorAt:p mask:mouseMask(event.modifierFlags)];
+ if(!cursor)[self.superview mouseMoved:event];
+ else if(self.window.isKeyWindow)[cursor set];
+}
 - (void)mouseEntered:(NSEvent*)event { [self updatePitchCursor]; }
-- (void)mouseExited:(NSEvent*)event { [self.window invalidateCursorRectsForView:self.superview]; }
 - (void)startViewportTimer {
  // Common modes include native scrollbar tracking, when REAPER's extension
  // timer can pause. Passive mode also needs to observe those layout changes.
@@ -143,7 +212,7 @@ static NSView* asView(HWND handle) {
  [[NSRunLoop mainRunLoop] addTimer:viewTimer forMode:NSRunLoopCommonModes];
 }
 - (void)startInput {
- [self startViewportTimer];
+ [self syncTrackingArea];[self startViewportTimer];
  scrollMonitor=[[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel handler:^NSEvent*(NSEvent* event) {
    if(overlay && event.window==overlay.window) requestViewSync();
    return event; // Observe only; native scroll delivery remains intact.
@@ -169,9 +238,12 @@ static NSView* asView(HWND handle) {
  if(!editing){previewViewport.request();previewDirty=true;[self setNeedsDisplay:YES];}
 }
 - (void)stopInput {
+ vibratoTip.hide();
  [viewTimer invalidate]; [viewTimer release]; viewTimer=nil;
  if(scrollMonitor) { [NSEvent removeMonitor:scrollMonitor]; [scrollMonitor release]; scrollMonitor=nil; }
+ pressedTool=0;
  if(pitchTracking) { [self removeTrackingArea:pitchTracking]; [pitchTracking release]; pitchTracking=nil; }
+ if(barTracking) { [self removeTrackingArea:barTracking]; [barTracking release]; barTracking=nil; }
  [self discardCursorRects];
 }
 - (void)syncViewport:(NSTimer*)timer {
@@ -186,11 +258,14 @@ static NSView* asView(HWND handle) {
 }
 
 
-- (NSRect)noteArea { return NSMakeRect(0,62,self.bounds.size.width,std::max(0.0,self.bounds.size.height-62-view.lanesHeight-16)); }
+- (NSRect)noteArea {
+ mpe::NoteArea area(int(self.bounds.size.width),int(self.bounds.size.height),view.lanesHeight);
+ return NSMakeRect(0,area.top,area.right,area.bottom-area.top);
+}
 - (NSView*)hitTest:(NSPoint)point {
  if(!editing)return nil;
  NSPoint local=[self convertPoint:point fromView:self.superview];
- if(NSPointInRect(local,NSMakeRect(6,2,618,27)) || NSPointInRect(local,[self noteArea])) return self;
+ if(NSPointInRect(local,[self noteArea]) || NSPointInRect(local,[self barRect]))return self;
  return nil;
 }
 - (double)xFor:(double)ppq {
@@ -206,7 +281,7 @@ static NSView* asView(HWND handle) {
    double ppq=view.beats() ? view.left+p.x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+p.x/view.zoom);
    timed.push_back({ppq,p.y});
  }
- return mpe::gesture(timed,note.start,note.end,[self yFor:note.pitch],smooth,view.rowHeight,snapPitch);
+ return mpe::gesture(timed,note.start,note.end,[self yFor:note.pitch],smooth && !drawOverride,view.rowHeight,snapPitch);
 }
 - (std::vector<mpe::Bend>)handlesFor:(const mpe::Note&)note {
  mpe::PerformanceSpan timing("curve.handles");
@@ -232,8 +307,8 @@ static NSView* asView(HWND handle) {
  if(!mpe::parseView(chunkBuffer.data(),int(GetMediaItemTakeInfo_Value(take,"IP_TAKENUMBER")),next)) return false;
  std::ostringstream key; key<<std::setprecision(17)<<next.left<<' '<<next.zoom<<' '<<next.topPitch<<' '<<next.rowHeight<<' '<<next.timebase<<' '<<next.lanesHeight;
  if(geometryKey!=key.str() || !NSEqualSizes(oldSize,self.bounds.size)) {
-   dragging=false; pendingHandleInsert=false; handleIndex=-1;segmentIndex=-1; handleNodes.clear(); points.clear();
-   geometryKey=key.str(); view=next; oldSize=self.bounds.size; previewDirty=true; [self setNeedsDisplay:YES];
+   vibratoTip.hide();dragging=false; gesture={};drawOverride=false; handleIndex=-1;segmentIndex=-1; handleNodes.clear(); points.clear();
+   geometryKey=key.str(); view=next; oldSize=self.bounds.size; previewDirty=true; [self syncTrackingArea];[self setNeedsDisplay:YES];
    if(!editing)previewViewport.follow();
    [self.window invalidateCursorRectsForView:self];
  }
@@ -241,6 +316,7 @@ static NSView* asView(HWND handle) {
 }
 - (bool)refresh {
  mpe::PerformanceSpan timing("model.refresh");
+ if(editing && theme.refresh())[self setNeedsDisplay:YES];
  if(!ValidatePtr2(project,take,"MediaItem_Take*"))return false;
  if(!points.empty() || handleIndex>=0)return true;
  int revision=GetProjectStateChangeCount(project);
@@ -249,8 +325,8 @@ static NSView* asView(HWND handle) {
  char current[128]{};
  if(!readPitchHash(take,current,sizeof(current))) return false;
  if(strcmp(current,hash)) {
-   dragging=false; pendingHandleInsert=false; handleIndex=-1;segmentIndex=-1; handleNodes.clear(); points.clear();
-   notes.clear(); events.clear(); std::fill(used,used+16,false);
+   vibratoTip.hide();dragging=false; gesture={};drawOverride=false; handleIndex=-1;segmentIndex=-1; handleNodes.clear(); points.clear();
+   selectedPoint=-1;notes.clear(); events.clear(); std::fill(used,used+16,false);
    int count=0,ccCount=0,textCount=0;
    MIDI_CountEvts(take,&count,&ccCount,&textCount);
    int firstSelected=-1;
@@ -349,14 +425,15 @@ static NSView* asView(HWND handle) {
  // Viewport timers/scroll callbacks maintain geometry. Painting and mouse
  // gestures use memory only: never serialize the take in this path.
  [NSGraphicsContext saveGraphicsState]; NSRectClip([self noteArea]);
+ auto color=[](mpe::ThemeRGB c){return [NSColor colorWithSRGBRed:c.r/255.0 green:c.g/255.0 blue:c.b/255.0 alpha:1];};
+ NSColor* accent=color(theme.accent);
  for(const auto& n:notes) {
    double left=[self xFor:n.start],right=[self xFor:n.end],base=[self yFor:n.pitch];
    if(right<0 || left>self.bounds.size.width || base<62 || base>NSMaxY([self noteArea])) continue;
    bool active=n.index==selected;
-   [[NSColor colorWithCalibratedWhite:1 alpha:active ? 0.5 : 0.18] setStroke];
-   NSBezierPath* zero=[NSBezierPath bezierPath]; [zero moveToPoint:NSMakePoint(left,base)]; [zero lineToPoint:NSMakePoint(right,base)]; [zero stroke];
+   NSBezierPath* zero=[NSBezierPath bezierPath]; [zero moveToPoint:NSMakePoint(left,base)]; [zero lineToPoint:NSMakePoint(right,base)];
    std::vector<mpe::Bend> preview;
-   if(active && dragging) preview=handleIndex>=0 ? mpe::previewHandles(handleNodes,smooth,n,n.muted ? allEvents[n.channel] : audibleEvents[n.channel],segmentIndex) : [self drawnCurve:n];
+   if(active && dragging) preview=handleIndex>=0 ? mpe::previewHandles(handleNodes,smooth,n,n.muted ? allEvents[n.channel] : audibleEvents[n.channel],segmentIndex,gesture.keepShape(),gesture.movedPoint()) : [self drawnCurve:n];
    NSBezierPath* path=[NSBezierPath bezierPath];
    bool first=true;
    auto vertex=[&](double x,double value) {
@@ -369,38 +446,57 @@ static NSView* asView(HWND handle) {
    auto ppqFor=[&](double x){return view.beats() ? view.left+x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+x/view.zoom);};
    if(!preview.empty())mpe::drawStroke(n,data,preview,self.bounds.size.width,xFor,ppqFor,vertex);
    else mpe::drawPitchLine(n,data,active,std::max(0.0,left),std::min(self.bounds.size.width,right),xFor,ppqFor,vertex);
+   [[NSColor colorWithCalibratedWhite:1 alpha:active ? 0.5 : 0.18] setStroke];[zero stroke];
    [[NSColor colorWithCalibratedWhite:0 alpha:n.muted ? 0.3 : 1.0] setStroke];
    path.lineWidth=1.5; [path stroke];
    if(active && (!vibratoTool || segmentVibrato) && (!dragging || handleIndex>=0 || vibratoTool)) {
+     NSRect selectedDisk=NSZeroRect;
      bool saved=vibratoTool && !vibratoState.anchors.empty() && vibratoState.channel==n.channel &&
                 vibratoState.pitch==n.pitch && vibratoState.begin==n.start && vibratoState.end==n.end;
+     int index=0;
      for(auto node:saved ? vibratoState.anchors : [self handlesFor:n]) {
        double x=[self xFor:n.start+node.fraction*(n.end-n.start)];
        double y=base-(node.value-8192)/8192.0*48*view.rowHeight;
-       NSBezierPath* handle=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-4,y-4,8,8)];
-       [NSColor.whiteColor setFill];[handle fill];[NSColor.blackColor setStroke];handle.lineWidth=1.5;[handle stroke];
+       bool chosen=!vibratoTool && index==(handleIndex>=0 ? gesture.selectedPoint() : selectedPoint);
+       ++index;
+       double size=chosen ? theme.handles.selected : theme.handles.normal;
+       if(size<=0)continue;
+       NSRect disk=NSMakeRect(mpe::HandleSizes::origin(x,size),mpe::HandleSizes::origin(y,size),size,size);
+       if(chosen){selectedDisk=disk;continue;}
+       [NSColor.blackColor setFill];[[NSBezierPath bezierPathWithOvalInRect:disk] fill];
+       if(size>2) {
+         [NSColor.whiteColor setFill];[[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(disk,1,1)] fill];
+       }
+     }
+     if(!NSIsEmptyRect(selectedDisk)) {
+       [NSColor.blackColor setFill];[[NSBezierPath bezierPathWithOvalInRect:selectedDisk] fill];
      }
    }
  }
  [NSGraphicsContext restoreGraphicsState];
- [[NSColor colorWithCalibratedWhite:0.08 alpha:0.95] setFill];
- NSRectFillUsingOperation(NSMakeRect(6,2,618,vibratoTool ? 54 : 27),NSCompositingOperationSourceOver);
- auto label=[&](NSString* text,double x,BOOL active,double y=7) {
-   [text drawAtPoint:NSMakePoint(x,y) withAttributes:@{NSForegroundColorAttributeName:active ? NSColor.systemOrangeColor : NSColor.whiteColor,NSFontAttributeName:[NSFont systemFontOfSize:12]}];
- };
- label(@"Freehand [F]",14,!smooth && !vibratoTool); label(@"Smooth [S]",112,smooth && !vibratoTool);
- label(@"Flat [0]",208,NO); label(@"Vibrato [V]",274,vibratoTool && !segmentVibrato);
- label(@"Segment [G]",365,vibratoTool && segmentVibrato); label(@"Snap [N]",466,snapPitch); label(@"Off [Esc]",548,NO);
- if(vibratoTool)label([NSString stringWithFormat:@"%@ · %.1f Hz · %.0f cents · Start %.0f%% · Ramp %.0f%% · Shift-drag for timing",
-    segmentVibrato ? @"Segment vibrato" : @"Note vibrato",vibratoRate,vibratoDepth,vibratoStart*100,vibratoRamp*100],14,NO,33);
-
+ auto bar=[self pitchBar];
+ if(!bar.count || !NSIntersectsRect(dirty,[self barRect]))return;
+ [color(theme.background) setFill];NSRectFill([self barRect]);
+ NSColor* normal=color(theme.text);
+ int left=bar.x;
+ for(int i=0;i<bar.count;i++) {
+   auto button=bar.buttons[i];
+   bool on=bar.active(button.key,smooth,vibratoTool,segmentVibrato,snapPitch);
+   NSString* label=i ? [NSString stringWithUTF8String:button.label] : (folded ? @"▶" : @"◀");
+   NSDictionary* attrs=@{NSForegroundColorAttributeName:on ? accent : normal,
+      NSFontAttributeName:[NSFont systemFontOfSize:button.width<26 ? 10 : 12]};
+   NSSize size=[label sizeWithAttributes:attrs];
+   [label drawAtPoint:NSMakePoint(left+floor((button.width-size.width)/2),bar.y+floor((bar.height-size.height)/2)) withAttributes:attrs];
+   if(on){[accent setFill];NSRectFill(NSMakeRect(left+5,bar.y+bar.height-2,button.width-10,2));}
+   left+=button.width;
+ }
 }
 - (BOOL)handlePitchKey:(unsigned int)key modifiers:(NSEventModifierFlags)modifiers {
  bool command=modifiers & NSEventModifierFlagCommand;
  if(modifiers & (NSEventModifierFlagOption|NSEventModifierFlagControl)) return NO;
  if(command) {
    if(key!='Z') return NO;
-   dragging=false; pendingHandleInsert=false; handleIndex=-1;segmentIndex=-1; handleNodes.clear(); points.clear();
+   vibratoTip.hide();dragging=false; gesture={};drawOverride=false; handleIndex=-1;segmentIndex=-1; handleNodes.clear(); points.clear();
    if(modifiers & NSEventModifierFlagShift) Undo_DoRedo2(project); else Undo_DoUndo2(project);
    [self refresh]; return YES;
  }
@@ -412,7 +508,9 @@ static NSView* asView(HWND handle) {
  else if(key=='N') snapPitch=!snapPitch;
  else if(key=='0') {vibratoTool=false; if([self selectedNote]) { readPitchHash(take,dragHash,sizeof(dragHash)); [self commitCurve:std::vector<mpe::Bend>{{0,8192},{1,8192}}]; } }
  else return NO;
- [self setNeedsDisplay:YES]; return YES;
+ if(vibratoTool || key=='0')selectedPoint=-1;
+ pitchActions.refresh();
+ [self updatePitchCursor];[self setNeedsDisplay:YES]; return YES;
 }
 - (void)keyDown:(NSEvent*)event {
  NSString* key=event.charactersIgnoringModifiers.uppercaseString;
@@ -420,9 +518,55 @@ static NSView* asView(HWND handle) {
  if(![self handlePitchKey:code modifiers:event.modifierFlags]) [self.superview keyDown:event];
 }
 - (void)scrollWheel:(NSEvent*)event {
- dragging=false; pendingHandleInsert=false; handleIndex=-1;segmentIndex=-1; handleNodes.clear(); points.clear();
+ pressedTool=0;vibratoTip.hide();
+ dragging=false; gesture={};drawOverride=false; handleIndex=-1;segmentIndex=-1; handleNodes.clear(); points.clear();
  [self.superview scrollWheel:event];
  [self refreshLayout]; [self displayIfNeeded]; requestViewSync();
+}
+- (void)beginEnvelope:(mpe::Binding)b target:(mpe::Hit)h at:(NSPoint)p {
+ auto n=[self selectedNote];if(!n)return;
+ auto nodes=[self handlesFor:*n];
+ mpe::Geometry geo{*n,[self yFor:n->pitch],view.rowHeight,theme.handles,selectedPoint};
+ if(!gesture.begin(b,h,{p.x,p.y},[self tickAt:p.x],geo,nodes,snapPitch,
+     [&](double t){return mpe::gridTick(editor,take,t);}))return;
+ gesture.joins(nodes,smooth);
+ handleNodes=std::move(nodes);handleIndex=std::max(0,gesture.index);segmentIndex=gesture.segment();
+ press=p;dragging=false;points.clear();
+ std::strncpy(dragHash,hash,sizeof(dragHash)-1);
+ [self setNeedsDisplay:YES];
+}
+- (void)rightMouseUp:(NSEvent*)event {}
+- (void)pickEnvelopeCommand:(NSMenuItem*)item { menuChoice=item.tag; }
+- (void)rightMouseDown:(NSEvent*)event {
+ if(!editing || handleIndex>=0 || !points.empty() || ![self refresh])return;
+ NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
+ if(!NSPointInRect(p,[self noteArea]))return;
+ auto h=[self targetAt:p];std::string prior=hash;int note=selected;
+ NSMenu* menu=[[[NSMenu alloc] initWithTitle:@"Pitch curve"] autorelease];
+ menu.autoenablesItems=NO;
+ auto add=[&](NSString* name,int tag,bool checked=false){
+   NSMenuItem* item=[menu addItemWithTitle:name action:@selector(pickEnvelopeCommand:) keyEquivalent:@""];
+   item.target=self;item.tag=tag;if(checked)item.state=NSControlStateValueOn;
+ };
+ if(h.target==mpe::Target::Point) {
+   add(@"Reset point to note pitch",1);
+   auto n=[self selectedNote];
+   if(n && h.index>0 && h.index+1<int([self handlesFor:*n].size()))add(@"Delete point",2);
+ } else if(h.target==mpe::Target::Segment) {
+   add(@"Insert point",3);add(@"Reset segment to linear",4);
+ }
+ if(menu.numberOfItems)[menu addItem:NSMenuItem.separatorItem];
+ bool env=mpe::automationMouse();
+ add(@"Use MIDI CC mouse modifiers",5,!env);add(@"Use envelope mouse modifiers",6,env);
+ menuChoice=0;[self retain];
+ [menu popUpMenuPositioningItem:nil atLocation:p inView:self];
+ NSInteger tag=menuChoice;
+ [self autorelease];
+ if(tag==5 || tag==6){mpe::setAutomationMouse(tag==6);[self updatePitchCursor];return;}
+ if(tag<1 || tag>4 || overlay!=self || !editing || selected!=note || prior!=hash)return;
+ using M=mpe::Motion;
+ [self beginEnvelope:mpe::Binding{tag==1 ? M::ResetPoint : tag==2 ? M::Erase : tag==3 ? M::Insert : M::Straighten} target:h at:p];
+ [self mouseUp:event];
 }
 - (void)mouseDown:(NSEvent*)event {
  mpe::PerformanceSpan timing("input.mouseDown");
@@ -430,49 +574,25 @@ static NSView* asView(HWND handle) {
  if(!ValidatePtr2(project,take,"MediaItem_Take*")) {closeOverlay();return;}
  if(GetProjectStateChangeCount(project)!=loadedRevision && ![self refresh]) {closeOverlay();return;}
  NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
- if(p.y<30) {
-   unsigned int key=p.x<108 ? 'F' : p.x<204 ? 'S' : p.x<270 ? '0' : p.x<358 ? 'V' :
-                    p.x<459 ? 'G' : p.x<541 ? 'N' : 27;
-   [self handlePitchKey:key modifiers:0];return;
- }
- pendingHandleInsert=false;handleIndex=-1;segmentIndex=-1; handleNodes.clear();
+ pressedTool=[self pitchBar].keyAt(p.x,p.y);
+ if(pressedTool || !NSPointInRect(p,[self noteArea]))return;
+ gesture={};drawOverride=false;handleIndex=-1;segmentIndex=-1; handleNodes.clear();
  auto current=[self selectedNote];
+ auto h=[self targetAt:p];
+ if(selectedPoint>=0){selectedPoint=-1;[self setNeedsDisplay:YES];}
  if(current && !vibratoTool) {
-   auto nodes=[self handlesFor:*current];
-   int nearby=mpe::nearestHandle(nodes,p.x,p.y,
-     [&](double f){return [self xFor:current->start+f*(current->end-current->start)];},
-     [&](int value){return [self yFor:current->pitch]-(value-8192)/8192.0*48*view.rowHeight;});
-   if(event.modifierFlags & NSEventModifierFlagOption) {
-     if(nearby>0 && nearby+1<int(nodes.size())) {
-       nodes.erase(nodes.begin()+nearby);handleNodes=nodes;handleIndex=0;
-       std::strncpy(dragHash,hash,sizeof(dragHash)-1);
-       [self commitCurve:handleNodes];
-     }
+   auto b=mpe::hostMouse(h,event.clickCount>=2,mouseMask(event.modifierFlags),smooth);
+   if(b.motion==mpe::Motion::None)return;
+   if(b.motion!=mpe::Motion::Draw) {
+     [self beginEnvelope:b target:h at:p];[self updatePitchCursor];
      return;
    }
-   if(nearby>=0) {
-     handleNodes=nodes;handleIndex=nearby;press=p;dragging=false;points.clear();
+   drawOverride=h.target!=mpe::Target::Lane || b.paint;
+   if(drawOverride && h.target!=mpe::Target::Lane) {
+     press=p;points={{p.x,p.y}};dragging=false;
      std::strncpy(dragHash,hash,sizeof(dragHash)-1);return;
    }
-   double clickPPQ=view.beats() ? view.left+p.x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+p.x/view.zoom);
-   double curveY=[self yFor:current->pitch]-(mpe::noteValueAt(current->muted ? allEvents[current->channel] : audibleEvents[current->channel],*current,clickPPQ)-8192)/8192.0*48*view.rowHeight;
-   bool bendCurve=smooth && std::abs(p.y-curveY)<=7;
-   if(bendCurve && event.clickCount<2 && p.x>[self xFor:current->start] && p.x<[self xFor:current->end]) {
-     double f=(clickPPQ-current->start)/(current->end-current->start);
-     auto at=std::upper_bound(nodes.begin(),nodes.end(),f,[](double value,auto node){return value<node.fraction;});
-     segmentIndex=std::clamp(int(at-nodes.begin())-1,0,int(nodes.size())-2);
-     handleNodes=nodes;handleIndex=0;pressTension=mpe::initialTension(nodes[segmentIndex],nodes[segmentIndex+1]);press=p;dragging=false;points.clear();
-     std::strncpy(dragHash,hash,sizeof(dragHash)-1);return;
-   }
-   if(event.clickCount>=2 && p.x>[self xFor:current->start] && p.x<[self xFor:current->end]) {
-     int value=mpe::pitchValue(([self yFor:current->pitch]-p.y)/view.rowHeight,snapPitch);
-     int index=mpe::insertHandle(nodes,*current,clickPPQ,value);
-     if(index<0)return;
-     handleNodes=nodes;handleIndex=index;press=p;dragging=false;pendingHandleInsert=true;points.clear();
-     std::strncpy(dragHash,hash,sizeof(dragHash)-1);[self setNeedsDisplay:YES];return;
-   }
- }
- if(event.modifierFlags & NSEventModifierFlagOption)return;
+ } else if(event.modifierFlags & NSEventModifierFlagOption)return;
  int hit=-1; double distance=1e9;
  // Prefer the selected note when its curve crosses another note row.
  auto active=[self selectedNote];
@@ -497,6 +617,7 @@ static NSView* asView(HWND handle) {
      [self handlesFor:*note],segmentVibrato,click,{vibratoDepth,vibratoRate,vibratoStart,vibratoRamp},
      [&](double t){return MIDI_GetProjTimeFromPPQPos(take,t);},[&](double t){return MIDI_GetPPQPosFromProjTime(take,t);});
    vibratoDepth=controls.depth;vibratoRate=controls.rate;vibratoStart=controls.start;vibratoRamp=controls.ramp;
+   vibratoTip.show(vibratoRate,vibratoDepth,vibratoStart,vibratoRamp);
    timingDrag=bool(event.modifierFlags & NSEventModifierFlagShift);pressStart=vibratoStart;pressRamp=vibratoRamp;
  }
  press=p;pressDepth=vibratoDepth;pressRate=vibratoRate;points={{p.x,p.y}};dragging=false; [self setNeedsDisplay:YES];
@@ -513,21 +634,19 @@ static NSView* asView(HWND handle) {
      double width=std::max(1.0,[self xFor:note->start+vibratoState.right()*length]-[self xFor:note->start+vibratoState.left()*length]);
      vibratoStart=std::clamp(pressStart+(p.x-press.x)/width,0.0,1.0);
      vibratoRamp=std::clamp(pressRamp+(press.y-p.y)/200,0.0,1.0);
-     [self setNeedsDisplay:YES];return;
+   } else {
+     vibratoDepth=std::clamp(pressDepth+(press.y-p.y)/view.rowHeight*100,0.0,200.0);
+     vibratoRate=std::clamp(pressRate+(p.x-press.x)/80,2.0,10.0);
    }
-   vibratoDepth=std::clamp(pressDepth+(press.y-p.y)/view.rowHeight*100,0.0,200.0);
-   vibratoRate=std::clamp(pressRate+(p.x-press.x)/80,2.0,10.0);
+   vibratoTip.show(vibratoRate,vibratoDepth,vibratoStart,vibratoRamp);
    [self setNeedsDisplay:YES];return;
  }
  if(handleIndex>=0) {
    auto n=[self selectedNote];if(!n)return;
-   double ppq=view.beats() ? view.left+p.x/view.zoom : MIDI_GetPPQPosFromProjTime(take,MIDI_GetProjTimeFromPPQPos(take,view.left)+p.x/view.zoom);
-   int value=mpe::pitchValue(([self yFor:n->pitch]-p.y)/view.rowHeight,snapPitch);
-   if(segmentIndex>=0) {
-     mpe::reshapeSegment(handleNodes[segmentIndex],handleNodes[segmentIndex+1],pressTension,press.y-p.y);
-     [self setNeedsDisplay:YES];return;
-   }
-   mpe::moveHandle(handleNodes,*n,size_t(handleIndex),ppq,value);
+   mpe::Geometry geo{*n,[self yFor:n->pitch],view.rowHeight,theme.handles,selectedPoint};
+   gesture.move({p.x,p.y},geo,handleNodes,snapPitch,[&](double t){return [self xFor:t];},
+     [&](double x){return [self tickAt:x];},[&](double t){return mpe::gridTick(editor,take,t);});
+   gesture.joins(handleNodes,smooth);[self updatePitchCursor];
    [self setNeedsDisplay:YES];return;
  }
  // Keep vertical/backward movement and clamp x to the note boundary. Beyond
@@ -545,10 +664,23 @@ static NSView* asView(HWND handle) {
 }
 - (void)mouseUp:(NSEvent*)event {
  mpe::PerformanceSpan timing("input.mouseUp");
- if(!dragging && !pendingHandleInsert && !(vibratoTool && !points.empty())) { points.clear(); handleIndex=-1;segmentIndex=-1; handleNodes.clear(); return; }
+ if(pressedTool) {
+   int key=pressedTool;pressedTool=0;
+   NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
+   if(!editing || [self pitchBar].keyAt(p.x,p.y)!=key)return;
+   if(key==mpe::PitchBar::fold) {
+     NSRect before=[self barRect];
+     folded=!folded;[self syncTrackingArea];
+     [self setNeedsDisplayInRect:NSUnionRect(before,[self barRect])];
+   } else if(key!='0' || [self refresh]) [self handlePitchKey:key modifiers:0];
+   return;
+ }
+ vibratoTip.hide();
+ bool write=handleIndex>=0 ? gesture.changed : (dragging || (vibratoTool && !points.empty()));
  auto n=[self selectedNote];
- if(n) { auto bends=handleIndex>=0 ? handleNodes : [self drawnCurve:*n]; if(!bends.empty()) [self commitCurve:bends]; }
- dragging=false; pendingHandleInsert=false; handleIndex=-1;segmentIndex=-1; handleNodes.clear(); points.clear(); [self setNeedsDisplay:YES];
+ if(!write && handleIndex>=0)selectedPoint=gesture.selectedPoint();
+ if(write && n) { auto bends=handleIndex>=0 ? handleNodes : [self drawnCurve:*n]; if(!bends.empty()) [self commitCurve:bends]; }
+ dragging=false;gesture={};drawOverride=false;handleIndex=-1;segmentIndex=-1;handleNodes.clear();points.clear();[self updatePitchCursor];[self setNeedsDisplay:YES];
 }
 - (void)commitCurve:(const std::vector<mpe::Bend>&)input {
  if(input.empty())return;
@@ -560,20 +692,20 @@ static NSView* asView(HWND handle) {
  int target=mpe::allocate(n,notes,used);
  if(target<0) { message("No unused MPE member channel is available for this overlapping note."); return; }
  auto range=mpe::editRange(n,target,input);
- bool controlled=!vibratoTool && (handleIndex>=0 || (smooth && !points.empty()));
+ bool controlled=!vibratoTool && (handleIndex>=0 || (smooth && !drawOverride && !points.empty()));
  bool freehand=!vibratoTool && !controlled && !points.empty();
  const auto& original=n.muted ? allEvents[n.channel] : audibleEvents[n.channel];
- auto bends=controlled ? mpe::handleEdit(input,smooth,n,original,segmentIndex,target,range)
+ auto bends=controlled ? mpe::handleEdit(input,smooth,n,original,segmentIndex,target,range,gesture.keepShape(),gesture.movedPoint())
                        : freehand ? mpe::freehandEdit(n,original,input,snapPitch)
                                   : mpe::splicePitch(n,original,input);
  if(target!=n.channel)for(auto& b:bends)b.retained=false;
  int expectedNotes=int(notes.size());
  std::vector<char> backup;
  if(![self readMidi:backup expectedNotes:expectedNotes]) {message("Could not read a complete, valid MIDI snapshot; no edit made.");return;}
- // Freehand reads its handles from the patched MIDI, just as on reload.
+ // Read freehand and vibrato handles from the tick-aligned MIDI, just as on reload.
  std::vector<mpe::Bend> committedHandles;
  if(controlled)committedHandles=mpe::committedHandles(input,bends);
- else if(!freehand)committedHandles=mpe::handles(bends,20,smooth);
+ else if(!freehand && !vibratoTool)committedHandles=mpe::handles(bends,20,smooth);
  mpe::measure("midi.undoBegin",[&]{Undo_BeginBlock2(project);});MIDI_DisableSort(take);
  bool ok=true;std::vector<char> source=backup,output;
  if(target!=n.channel) {
@@ -612,19 +744,20 @@ static NSView* asView(HWND handle) {
    std::stable_sort(events.begin(),events.end(),[](auto a,auto b){return a.time<b.time;});
    [self reindexEvents];
    readPitchHash(take,hash,sizeof(hash));loadedRevision=GetProjectStateChangeCount(project);
+   selectedPoint=handleIndex>=0 ? gesture.selectedPoint() : -1;
    cachedHandles=std::move(committedHandles);cachedHandleNote=n.index;
    cachedHandleHash=hash;cachedHandleSmooth=smooth;
-   dragging=false;pendingHandleInsert=false;handleIndex=-1;segmentIndex=-1;handleNodes.clear();points.clear();
+   dragging=false;gesture={};drawOverride=false;handleIndex=-1;segmentIndex=-1;handleNodes.clear();points.clear();
    [self setNeedsDisplay:YES];[self displayIfNeeded];
  } else {
-   dragging=false;pendingHandleInsert=false;handleIndex=-1;segmentIndex=-1;points.clear();hash[0]=0;loadedRevision=-1;[self refresh];
+   dragging=false;gesture={};drawOverride=false;handleIndex=-1;segmentIndex=-1;points.clear();hash[0]=0;loadedRevision=-1;[self refresh];
  }
  mpe::measure("view.updateArrange",[&]{UpdateArrange();});loadedRevision=GetProjectStateChangeCount(project);
  if(!ok)message(restored ? "The edit was rejected. The validated MIDI snapshot was restored and the note count verified." : "The edit failed and restoration could not be verified. Disable MPE editing and use Undo.");
 }
 @end
 static void refreshToolbars() {
- if(host && RefreshToolbar2) { RefreshToolbar2(0,command); if(midiCommand) RefreshToolbar2(32060,midiCommand); }
+ if(host && RefreshToolbar2) { RefreshToolbar2(0,command); if(midiCommand) RefreshToolbar2(32060,midiCommand);pitchActions.refresh(); }
 }
 static void closeOverlay() {
  if(!overlay)return;
@@ -638,9 +771,9 @@ static void closeOverlay() {
 static void stopEditing() {
  if(!overlay || !overlay->editing)return;
  if(!previewAction.enabled){closeOverlay();return;}
- overlay->editing=false;
+ overlay->editing=false;overlay->selectedPoint=-1;
  [overlay stopInput];
- overlay->dragging=false;overlay->pendingHandleInsert=false;
+ overlay->dragging=false;overlay->gesture={};overlay->drawOverride=false;
  overlay->handleIndex=-1;overlay->segmentIndex=-1;
  overlay->handleNodes.clear();overlay->points.clear();
  [overlay.window makeFirstResponder:overlay.superview];
@@ -736,18 +869,26 @@ static bool onAction(KbdSectionInfo*,int cmd,int,int,int,HWND) {
    if(!previewAction.enabled && overlay && !overlay->editing)closeOverlay();
    return true;
  }
- if(cmd!=command && cmd!=midiCommand) return false;
- if(overlay && overlay->editing) { stopEditing(); return true; }
+ int tool=pitchActions.key(cmd);
+ if(!tool && cmd!=command && cmd!=midiCommand)return false;
+ if(!tool && overlay && overlay->editing) { stopEditing(); return true; }
  HWND editor=MIDIEditor_GetActive();
  MediaItem_Take* take=editor ? MIDIEditor_GetTake(editor) : nullptr;
+ auto project=EnumProjects(-1,nullptr,0);
+ if(overlay && (overlay->take!=take || overlay->editor!=editor || overlay->project!=project))closeOverlay();
+ if(tool && overlay && overlay->editing) {
+   if(![overlay refresh]){closeOverlay();return true;}
+   [overlay.window makeFirstResponder:overlay];
+   [overlay handlePitchKey:tool modifiers:0];
+   return true;
+ }
+ if(tool=='0')return true;
  if(!take) { message("Open the built-in MIDI editor, then enable MPE pitch editing."); return true; }
  if(NSApp && !mpe::applicationGate::install(object_getClass(NSApp),filterApplicationEvent)) {
    message("Could not install native keyboard capture. MPE editing was not enabled."); return true;
  }
  auto parent=pianoView(editor);
  if(!parent) { message("This build needs js_ReaScriptAPI to find the native MIDI piano roll. Install/enable it and restart REAPER."); return true; }
- auto project=EnumProjects(-1,nullptr,0);
- if(overlay && (overlay->take!=take || overlay->editor!=editor || overlay->project!=project))closeOverlay();
  bool ready;
  if(overlay) {
    [overlay stopInput];
@@ -757,13 +898,15 @@ static bool onAction(KbdSectionInfo*,int cmd,int,int,int,HWND) {
  if(!ready){closeOverlay();message("Could not read this MIDI editor's layout. Standard piano-roll mode is required.");return true;}
  [parent.window makeFirstResponder:overlay];
  [overlay startInput];
+ if(tool && !(tool=='N' && overlay->snapPitch))[overlay handlePitchKey:tool modifiers:0];
+ [overlay updatePitchCursor];
  [overlay setNeedsDisplay:YES];
  refreshToolbars();
  return true;
 }
 extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE,reaper_plugin_info_t* rec) {
  if(!rec) {
-   closeOverlay(); mpe::applicationGate::uninstall(); if(host) { host->Register("-accelerator",&keyboardHook); heldKeys.fill(false); host->Register("-timer",(void*)tick); host->Register("-hookcommand2",(void*)onAction); host->Register("-toggleaction",(void*)toggleState); previewAction.uninstall(host);host->Register("-gaccel",&action); if(midiCommand) host->Register("-custom_action",&midiAction); } host=nullptr; return 0;
+   closeOverlay(); mpe::applicationGate::uninstall(); if(host) { host->Register("-accelerator",&keyboardHook); heldKeys.fill(false); host->Register("-timer",(void*)tick); host->Register("-hookcommand2",(void*)onAction); host->Register("-toggleaction",(void*)toggleState); pitchActions.uninstall(host);previewAction.uninstall(host);host->Register("-gaccel",&action); if(midiCommand) host->Register("-custom_action",&midiAction); } mpe::loadThemeCursor=nullptr;host=nullptr; return 0;
  }
  if(rec->caller_version!=REAPER_PLUGIN_VERSION || REAPERAPI_LoadAPI(rec->GetFunc)) return 0;
  host=rec;
@@ -771,7 +914,8 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
  command=host->Register("command_id",(void*)"MPE_DRAW_ONE_NOTE"); if(!command) return 0;
  action.accel.cmd=command; action.desc="MPE: Toggle per-note pitch editing";
  host->Register("gaccel",&action); midiCommand=host->Register("custom_action",&midiAction);
- previewAction.install(host);
+ mpe::loadThemeCursor=reinterpret_cast<mpe::ThemeCursorLoader>(host->GetFunc("LoadThemeCursor"));
+ previewAction.install(host);pitchActions.install(host);
  keyboardHook={translatePitchKey,true,nullptr}; host->Register("accelerator",&keyboardHook);
  host->Register("hookcommand2",(void*)onAction); host->Register("toggleaction",(void*)toggleState); host->Register("timer",(void*)tick);
  return 1;

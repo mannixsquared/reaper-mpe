@@ -8,43 +8,78 @@ A C++ REAPER extension for macOS and Windows that draws per-note pitch curves in
 2. Set the instrument to MPE lower zone (manager channel 1, members 2–16), with **±48 semitone member-channel pitch bend range**. The extension does not configure the synth.
 3. Open the built-in MIDI editor in standard piano-roll mode with all pitch rows visible. Show all MIDI channels.
 4. Run **MPE: Toggle per-note pitch editing** from the **MIDI Editor** or **Main** action list. It can be assigned to a shortcut or toolbar button; the button reflects whether editing is on. The old prototype action ID is preserved in Main, so existing shortcuts still work.
-5. Pitch curves appear on every visible note in the active take. Notes without pitch data have horizontal lines. All pitch curves are black. The selected curve shows white-filled handles outlined in black. Click a note or its selected curve to select it.
-6. Drag a selected curve’s handle to reshape it, or draw away from the handles to repaint a section in Freehand mode. Release to commit. Up raises pitch, down lowers it: **one piano-roll row = one semitone**, following vertical zoom. The overlay stays on, so select another note and continue.
+5. Every visible note in the active take shows a black pitch curve. Notes without pitch data have horizontal lines. Click a note to show its white handles with black outlines. Click a handle to select it and fill it solid black. Hovering changes only the cursor. Selecting a point leaves the MIDI and undo history unchanged.
+6. In Smooth mode, drag a segment up or down to move it. Alt/Option-drag to bend it. Press F to repaint a section in Freehand mode. Release to commit. Up raises pitch, down lowers it: **one piano-roll row = one semitone**, following vertical zoom. The overlay stays on, so select another note and continue.
 7. Click **Off**, press **Escape**, or run the toggle action again to return to native note editing. Pitch data remains ordinary MIDI and plays without the extension.
 
 Use **MPE: Toggle faint pitch curves when not editing** in the MIDI Editor or Main action list to show or hide the preview. It defaults to on and REAPER remembers your choice across restarts. You can assign it to a shortcut or toolbar button. Turning it off removes the preview overlay and its scroll timer. Editing still shows the per-note curves.
 
 When MPE editing is off and the preview is enabled, faint lines show pitch bends on member channels 2–16 in the active take. Notes at neutral pitch stay unmarked. The preview keeps REAPER's normal mouse and keyboard controls available and caches the visible curves between changes to the MIDI or viewport. A separate viewport check follows native scrolling and zoom even when REAPER leaves the project revision unchanged. It checks less often while idle and skips takes without pitch bends.
 
-The small toolbar in the MIDI ruler has these controls:
+## Pitch toolbar
 
-| Control | Shortcut | Behaviour |
+The pitch toolbar appears at the top left of the MIDI ruler while MPE editing is active. Click **◀** to collapse it to a single arrow and **▶** to expand it. Labels shorten in narrow editors. The uncovered ruler keeps REAPER’s native cursors, clicks and drags, as do the piano keys, CC lanes and scrollbars. The note grid stays clear of buttons.
+
+The extension leaves your REAPER toolbars intact. To add any of these actions to your own toolbar, right-click the MIDI piano roll toolbar, choose **Customize toolbar**, click **Add** and search for **MPE:**.
+
+| Control | MPE action | Shortcut while editing |
 | --- | --- | --- |
-| Freehand | F | Repaint only the time covered by the stroke. |
-| Smooth | S | Drag the selected curve to bend it, or drag a handle to reshape it. Drawing away from the curve creates a smooth transition. |
-| Flat | 0 | Reset the selected note's pitch to a horizontal, unbent line. |
-| Off | Escape | Leave edit mode. |
-| Vibrato | V | Apply vibrato to the whole note. Drag vertically for depth and horizontally for rate. |
-| Segment | G | Apply vibrato between the two handles surrounding the click. |
-| Snap | N | Toggle semitone snapping for drawing and handle placement. Off by default. |
+| Off | Toggle per-note pitch editing | Escape exits |
+| Freehand | Select Freehand | F |
+| Smooth | Select Smooth | S |
+| Vibrato | Select note vibrato | V |
+| Segment | Select segment vibrato | G |
+| Snap | Toggle pitch snap to semitones | N |
+| Flat | Reset selected note to flat pitch | 0 |
 
-In Smooth mode, drag a sloping segment up or down to adjust its Bézier tension. You can also Alt-drag the same segment in REAPER’s pitch bend lane. Both editors use the same two pitch points and the same tension. Dragging up raises the middle of the curve whether the pitch is rising or falling. Drag a level segment to bow it up or down. On release, the peak becomes an editable point in both editors. A single click without dragging makes no edit. Double-click to add a handle. Segment shapes and anchors are saved as non-playing MIDI metadata and restored when the editor reopens, provided the note and its generated pitch events are unchanged. Switch to Freehand to repaint part of the curve.
+Choosing a drawing or vibrato tool turns on editing. The active tool and pitch snap buttons light up even when you switch by keyboard. Snap is independent of REAPER’s time grid. Clicking Snap while editing is off enables both editing and pitch snap. Flat only resets the selected note while editing is on.
 
-Drag handles vertically to change pitch and horizontally to move the control point in time. Endpoints stay fixed to the note boundaries. Dragging an interior point stops one MIDI tick short of its neighbour. You can keep dragging vertically to change its pitch. Flat, straight and simple eased curves use just two endpoint handles. Double-click the selected curve to add an interior handle; it commits on release even without dragging. You can also keep dragging after the double-click to place it. **Alt/Option-click an interior handle to delete it** and reconnect its neighbours. Each addition or deletion is one undoable edit. The two endpoint handles are retained. Smooth mode interpolates handles with a cubic curve; rising/falling segments stay within their endpoint pitches, while flat segments can be bowed deliberately; Freehand mode joins them with straight segments. Moving a handle writes the curve in one undo step. The editor restores saved handles when you reopen a project or undo an edit. It can also reconstruct up to 64 handles from existing MIDI. Very dense imported shapes may be approximated when edited through handles.
+## Mouse controls
+
+Handle sizes follow **Preferences → Appearance → Envelope point size scaling** and **Scale non-selected**. With both set to 1.0, the white centre matches the 6-pixel diameter of MIDI CC points at standard display scale. A 1-pixel black outline brings the total diameter to 8 pixels. The scaling settings resize the centre while the outline stays 1 pixel thick. Changes apply while the editor is open. The grab radius stays at least 7 pixels and expands for larger handles. When targets overlap, the closest point wins.
+
+Smooth starts with REAPER’s MIDI CC mouse modifiers. **Right-click in the piano roll while editing** to switch between MIDI CC and track-envelope mouse modifiers. The extension remembers this choice. Right-click a point or segment to see its editing commands.
+
+These gestures assume REAPER 7.86’s default MIDI CC assignments. Use Option for Alt and Command for Ctrl on macOS.
+
+| Gesture on the selected note | Result |
+| --- | --- |
+| Drag a point | Move it in time and pitch. The first and last points stay at the note boundaries. |
+| Shift-drag a point | Move without snapping to the time grid. |
+| Ctrl-Shift-drag a point | Lock to the first dominant axis. |
+| Double-click a point | Return that point to the note’s original pitch. |
+| Drag a segment in Smooth | Move both ends by the same pitch interval. Both stop together at the pitch limit. |
+| Alt-drag a segment | Adjust Bézier tension. On a level segment this creates an editable peak if there is room. |
+| Alt-double-click a segment | Make that segment linear, keeping the two pitches and times. |
+| Shift-click a segment | Insert a point. Keep dragging to position it. |
+| Double-click away from a point, within the note’s time span | Insert a point. Shift-double-click away from the line bypasses the time grid. |
+| Alt-click an interior point | Delete it and reconnect its neighbours. |
+| Alt-drag from a point or empty space | Erase crossed interior points in one undo step. Start away from a segment to avoid bending it. |
+| Ctrl-drag a segment | Repaint that section freehand. |
+
+**Time snapping** follows the MIDI editor’s snap button and grid division, including swing. It applies to inserting and moving points. **Snap (N)** separately controls semitone snapping. If the snapped position falls outside the note or on an existing point, use a finer grid or bypass time snapping. Interior points stay at least one MIDI tick apart.
+
+**Custom assignments.** Change assignments in REAPER’s Preferences under Mouse Modifiers. The extension reads them at the start of each gesture and leaves REAPER’s preferences untouched. MIDI CC mode uses the MIDI CC event and MIDI CC segment contexts. Envelope mode uses Envelope point and Envelope segment. Both use MIDI CC lane assignments away from the curve. Supported actions include moving, axis constraints, copying points, ignoring snap, insertion, deletion, individual resets, segment movement, curvature and fine vertical envelope edits. Segment moves operate on the two bounding points regardless of time selection. Drawing uses the extension’s stroke tools. Freehand reserves plain dragging over a segment for painting when the default move action is assigned. An unassigned segment double-click falls back to the CC lane double-click for insertion.
+
+Custom actions, scripts, property dialogs, marquee selection and operations on groups of selected points are unsupported. Unsupported assignments on the selected curve do nothing. Vibrato and Segment vibrato retain their own gestures.
+
+**Point storage.** Each completed edit is one undo step. The extension stores anchors and shapes as non-playing MIDI metadata and restores them on reopen or undo when the note and generated MIDI still match. It can reconstruct up to 64 handles from existing MIDI. Editing a dense imported curve through its handles may approximate it.
 
 **REAPER’s pitch bend lane** uses one pitch point per handle when you edit a curve with handles. Four handles give you four pitch points. Adjacent segments share the middle points, and REAPER’s native shapes and Bézier tension control the transitions. You can insert a handle between two points if there is a free MIDI tick between them. Existing MIDI stays untouched until you edit it. Editing the handles of an older sampled curve can slightly change the bend between them as it switches to native interpolation. Vibrato still uses its own pitch samples.
 
 **Freehand** simplifies each new stroke when you release the mouse. The on-note handles use the same points as REAPER’s pitch bend lane. A straight stroke across a whole note needs only two points. Curved strokes use short straight segments, and Snap keeps each pitch change at the tick where you drew it. If a note still needs more than 64 points, the lane keeps the extra detail and the editor shows a simplified set of handles.
 
-Repainting part of a note preserves pitch events on either side. The editor can add points at the edges of your stroke to keep the new bend local. A vertical stroke changes one MIDI tick. For a full reset, use Flat (0). A new Smooth stroke still extends its first and last values to the note boundaries. You can draw vertically or backwards. Drawing over an earlier time replaces that section with the newest stroke. Dragging beyond the right edge keeps the endpoint following the mouse vertically. Click without dragging only selects. You can audition the result after releasing the stroke. Drawing does not stream live MIDI.
+Repainting part of a note preserves pitch events on either side. The editor can add points at the edges of your stroke to keep the new bend local. A vertical stroke changes one MIDI tick. For a full reset, use Flat (0). A new Smooth stroke still extends its first and last values to the note boundaries. You can draw vertically or backwards. Drawing over an earlier time replaces that section with the newest stroke. Dragging beyond the right edge keeps the endpoint following the mouse vertically. An ordinary single click without dragging only selects. You can audition the result after releasing the stroke. Drawing does not stream live MIDI.
 
 **Snap (N)** rounds Freehand pitches, Smooth stroke endpoints and newly placed or dragged handles to the nearest semitone. Snapped Freehand strokes hold each pitch. Smooth transitions and vibrato can pass through pitches between semitones. Toggling Snap leaves existing MIDI unchanged.
 
-In edit mode the piano roll uses a **crosshair drawing cursor**. The plugin filters F, S, V, G, N, 0 and Escape at the macOS application’s `sendEvent:` entry, before REAPER/SWELL translates native shortcuts; S changes tools without slicing, and Escape disables MPE editing while keeping the MIDI editor open. Modified shortcuts such as Cmd-S remain available to REAPER, and text fields retain normal typing.
+**Cursors.** The overlay requests [REAPER’s named cursors](https://www.reaper.fm/sdk/cursors/cursors.php) for the current mouse assignment, including overrides in the REAPER resource folder’s `Cursors` directory. Point movement uses the four-way cursor, segment movement uses vertical arrows, and Bézier adjustment uses horizontal arrows. Drawing, insertion, deletion and copying use their own cursors. An axis-constrained drag switches to the corresponding directional cursor once the axis is established. Vibrato uses the four-way cursor for its two controls. If a host cursor is unavailable, the extension uses a system cursor.
+
+The plugin filters F, S, V, G, N, 0 and Escape at the macOS application’s `sendEvent:` entry, before REAPER/SWELL translates native shortcuts; S changes tools without slicing, and Escape disables MPE editing while keeping the MIDI editor open. Modified shortcuts such as Cmd-S remain available to REAPER, and text fields retain normal typing.
 
 **Vibrato** applies to the whole note with V or to a single segment with G. To add vibrato after a bend, double-click in Smooth or Freehand to put a handle at the end of the bend, press G and click the section to its right. G shows the original handles so you can return to each segment independently. With only the two endpoint handles, the segment spans the whole note. Applying V again replaces segment settings across the note.
 
-Both tools use the same controls. Drag up/down for depth (0–200 cents) and right/left for rate (2–10 Hz). **Shift-drag right/left to move the start later/earlier; Shift-drag up/down to lengthen/shorten the ramp-in.** Start and ramp are percentages of the chosen note or segment. The toolbar displays all four settings. Defaults are 35 cents, 5.5 Hz, start at 15%, ramp over 35%. Each release is one undoable replacement, rather than another additive pass. The original pitch baseline and vibrato settings are saved as non-playing MIDI sequencer metadata in the take, so they survive editor closure and project saves. Playback remains ordinary pitch bend MIDI. A short release fades back to the baseline at the end of the selected span. Each application uses at most 4,096 sample intervals. REAPER connects new vibrato points with linear pitch bends. Existing stepped vibrato stays unchanged until edited.
+Both tools use the same controls. Drag up/down for depth (0–200 cents) and right/left for rate (2–10 Hz). **Shift-drag right/left to move the start later/earlier; Shift-drag up/down to lengthen/shorten the ramp-in.** Start and ramp are percentages of the chosen note or segment. A tooltip beside the pointer shows all four settings during the gesture. Defaults are 35 cents, 5.5 Hz, start at 15%, ramp over 35%. Each release is one undoable replacement, rather than another additive pass. The original pitch baseline and vibrato settings are saved as non-playing MIDI sequencer metadata in the take, so they survive editor closure and project saves. Playback remains ordinary pitch bend MIDI. A short release fades back to the baseline at the end of the selected span. Each application uses at most 4,096 sample intervals. REAPER connects new vibrato points with linear pitch bends. Existing stepped vibrato stays unchanged until edited.
 
 The editor reads saved whole-note vibrato from 0.2.0. Vibrato without saved settings, including plain imported MIDI, is treated as existing pitch data. Editing a vibrato curve with Freehand, Smooth, or Flat removes its editable vibrato layer. Native edits that change the stored note identity or generated bend events invalidate that layer; a subsequent vibrato application uses the current pitch curve as its baseline. Very dense original curves are sampled into a bounded baseline when the layer is first created.
 
@@ -72,7 +107,7 @@ Calls exceeding 16 ms are recorded by operation name and elapsed time in `/tmp/r
 - Pitch rendering uses MIDI's channel state. If existing notes share a channel, their bends are shared until independently edited onto separate channels. Muted notes' curves are shown dimmed.
 - Bézier segments use REAPER’s native CC shape and tension. Pitch bends use 14-bit MIDI values. Events at the same MIDI tick are coalesced. Curve endpoints stay before note-off so redraws do not leave stray events on the next note.
 - Later native move/copy/resize operations do not automatically carry attached expression: these are channel MIDI events. Turn edit mode off for native note manipulation. Re-enable it to see the resulting MIDI.
-- The plugin-host integration tests cover native overlay attachment and editing against a mock host, not live REAPER window layout or instrument playback. The updated layout needs interactive testing in REAPER.
+- The mock host and isolated REAPER tests use controlled viewport geometry. Real window layout, docking, display scaling and instrument playback require interactive testing.
 
 ## Build and install
 
@@ -90,11 +125,12 @@ Install defaults to `~/Library/Application Support/REAPER/UserPlugins/reaper_mpe
 
 - Curve mapping, pitch saturation, freehand and cubic interpolation, tick coalescing.
 - Vibrato fade-in/out, peak depth, cycle rate, deterministic variation, linear interpolation and independent segment edits across a tempo change.
+- Mouse assignment lookup and remapping, grid snapping and bypass, individual resets, segment movement and eraser sweeps.
 - Semitone snapping, partial Freehand replacement, and preservation of untouched pitch events and their flags.
 - Three-semitone joins in both directions at five vertical zoom levels, in both drawing modes.
 - Minimal flat/straight/eased handles, backward and vertical strokes, note-edge tracking, repeated complex smooth edits with bounded sample counts, handle ordering and bounds, smooth interpolation without overshoot, and actual mouse-driven handle edits preserving endpoint pitch and generating the expected MIDI values.
 - Blank/existing/muted bend rendering data, interpolation, multi-take layout parsing.
-- Persistent Cocoa overlay, action toggle state, repeated curve replacement, overlapping-note channel isolation, unrelated controller preservation.
+- Persistent Cocoa overlay, native tool actions, keyboard and toolbar state synchronisation, handle colours and live point scaling, vibrato tooltip lifetime, repeated curve replacement, overlapping-note channel isolation, unrelated controller preservation.
 - Undo transaction boundaries limited to item state, exact-stream rollback on write failure, stale-stroke rejection, and assertions that each edit uses one bulk write and one final sort.
 - Handle-click assertions for zero chunk reads, MIDI hashes or full enumerations when state is unchanged; release assertions for no full model reload.
 - Regression for REAPER returning success with an unchanged, unfilled buffer: retry at a larger capacity before any write.
